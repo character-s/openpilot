@@ -12,11 +12,6 @@ function agnos_init {
   # set success flag for current boot slot
   sudo abctl --set_success
 
-  # TODO: do this without udev in AGNOS
-  # udev does this, but sometimes we startup faster
-  sudo chgrp gpu /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
-  sudo chmod 660 /dev/adsprpc-smd /dev/ion /dev/kgsl-3d0
-
   # Check if AGNOS update is required
   if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
     AGNOS_PY="$DIR/openpilot/common/hardware/comma/agnos.py"
@@ -44,9 +39,12 @@ function gs_tailscale_restore {
   echo "gs_tailscale_restore: $DST を入れ直す"
   sudo mount -o remount,rw /
   sudo cp "$SRC" "$DST"
-  sudo mount -o remount,ro /
   sudo systemctl daemon-reload
-  sudo systemctl enable --now tailscaled
+  # 12-04: enable は /etc/systemd/system/*.wants/ に symlink を作るので、/ を ro に戻す前にやる
+  # (ro に戻してからだと enable が失敗し、次の起動からは上の cmp が一致して二度と直らない)
+  sudo systemctl enable tailscaled
+  sudo mount -o remount,ro /
+  sudo systemctl start tailscaled
 }
 
 function launch {

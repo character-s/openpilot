@@ -47,7 +47,8 @@ SCC_VISION_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_contro
 FETCHER_PY = 'openpilot/sunnypilot/models/fetcher.py'
 SCC_MAP_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_control/map_controller.py'
 MICI_MODELS_PY = 'openpilot/selfdrive/ui/sunnypilot/mici/layouts/models.py'
-MICI_TOGGLES_PY = 'openpilot/selfdrive/ui/mici/layouts/settings/toggles.py'
+# 12-04 追従: 上流 #39338 が toggles.py を driving.py に改名した
+MICI_TOGGLES_PY = 'openpilot/selfdrive/ui/mici/layouts/settings/driving.py'
 MICI_PERSONALITY_PY = 'openpilot/selfdrive/ui/mici/widgets/personality.py'
 PARAMS_KEYS_H = 'openpilot/common/params_keys.h'
 PANDAD_CC = 'openpilot/selfdrive/pandad/pandad.cc'
@@ -261,6 +262,15 @@ def test_panda_actually_switches_limits_on_the_flag():
     'tx_hook が toyota_raised_steer_limits で分岐していない = GS リミットが使われない'
   assert re.search(r'toyota_raised_steer_limits\s*=\s*GET_FLAG', src), \
     'toyota_init がフラグを読んでいない = 常に false になる'
+  # 12-04 追従 (opendbc の safety 二重化): モードの設定値は safety_setup (SafetySetup 構造体、declarations.h) に置く。
+  # hook は 2 つのコピー (safety_a / safety_b) で 1 回ずつ走って結果を突き合わせるので、構造体の外の static に戻すと
+  # 二重化の保護から外れる。メンバを落とすと c4 でファームを焼くときまでコンパイルエラーに気付けない。
+  assert 'safety_setup.toyota_raised_steer_limits ? TOYOTA_GS_F_TORQUE_STEERING_LIMITS' in src, \
+    'フラグが safety_setup の外にある (上流の二重化の対象から外れる)'
+  assert re.search(r'^\s*bool toyota_raised_steer_limits;', _read('opendbc_repo/opendbc/safety/declarations.h'), re.MULTILINE), \
+    'SafetySetup 構造体に toyota_raised_steer_limits が無い = ファームがコンパイルできない'
+  assert not re.search(r'^static\s+\w+\s+toyota_\w+\s*=', src, re.MULTILINE), \
+    'toyota.h に static の状態変数が戻った (二重化で 2 回更新される / 保護から外れる)'
 
 
 def test_interface_sets_the_raised_limits_flag():
@@ -285,12 +295,21 @@ def test_rx_check_honors_ignore_frequency_check():
   (宣言と toyota.h / chrysler / tesla の指定は残ったまま)。c4 の rlog では 0x365 を含む RX 対象 5 件とも健全なのに
   pandaStates.safetyRxChecksInvalid が 100% True だった。
   """
+  # 12-04 追従 (opendbc の safety 二重化): 実行時の「10Hz 未満は無効」(frequency_invalid) は無くなり、10Hz 未満の禁止は
+  # 上流のテスト (TestSafetyConfigs) 側に移った。実行時に残るのは遅延の判定だけで、免除付きの check は閾値が
+  # 10 メッセージぶん (5Hz なら 2 秒) に伸びる。⇒ 見張るのは「frequency_invalid が戻ってきたら免除を見ていること」と
+  # 「遅延の閾値が免除付きで頻度に合わせて伸びること」。
   src = _read(OPENDBC_SAFETY_H)
   m = re.search(r'bool frequency_invalid\s*=\s*(.*?);', src, re.DOTALL)
-  assert m, 'safety.h の最低頻度チェックの形が変わった。ignore_frequency_check の免除が残っているか手で読み直すこと'
-  assert 'ignore_frequency_check' in m.group(1), \
-    '最低頻度チェックが ignore_frequency_check を見ていない = 5Hz の DSU_CRUISE で RX 無効が立ちっぱなしになる'
-  assert re.search(r'0x365,[^\n]*\.frequency = 5U, \.ignore_frequency_check = true', _read(SAFETY_H)), \
+  if m:
+    assert 'ignore_frequency_check' in m.group(1), \
+      '最低頻度チェックが ignore_frequency_check を見ていない = 5Hz の DSU_CRUISE で RX 無効が立ちっぱなしになる'
+  assert not re.search(r'frequency\s*<\s*10U', src) or m, \
+    'safety.h に 10Hz 未満を弾く判定が別の形で入った。ignore_frequency_check の免除が効くか手で読み直すこと'
+  lag = re.search(r'if \(msg_check->ignore_frequency_check\) \{(.*?)\}', src, re.DOTALL)
+  assert lag and re.search(r'lag_threshold\s*=\s*10U\s*\*\s*\(1000000U\s*/\s*msg_check->frequency\)', lag.group(1)), \
+    'safety.h の遅延判定の形が変わった。5Hz の DSU_CRUISE が 1 秒の閾値で遅延扱いにならないか手で読み直すこと'
+  assert re.search(r'0x365, 0, 7, 5U,[^\n]*\.ignore_frequency_check = true', _read(SAFETY_H)), \
     'DSU_CRUISE (0x365) の RX check が 5Hz + 頻度免除でなくなった'
 
 
@@ -396,12 +415,17 @@ def test_more_aggressive_personality_survives():
   assert 'self.params[:,4] = t_follow' in mpc, 't_follow が実行時パラメータで渡っていない = コンパイル済み C を作り直さないと効かない'
   assert '% len(LONGITUDINAL_PERSONALITY_MAP)' in _read(SELFDRIVED_PY), '車間ボタンの循環が 3 段のまま = moreAggressive に回らない'
   # 10-15: 設定画面は専用ウィジェット。表示は上から車間の短い順、保存値は enum 番号 (表示 index とは別)
-  # 10-19: upstream #39100 に合わせて名前は "following distance"
-  assert 'PersonalityToggle("following distance", "LongitudinalPersonality"' in _read(MICI_TOGGLES_PY), \
+  # 10-19: upstream #39100 に合わせて名前は "following distance" → 12-04: upstream #39218 で "driving personality" に戻った
+  assert 'PersonalityToggle("driving personality", "LongitudinalPersonality"' in _read(MICI_TOGGLES_PY), \
     '専用ウィジェットでない (BigMultiParamToggle は 4 個目の pill が下端に食い込む)'
   assert 'set_personality(personality)' in _read(MICI_TOGGLES_PY), '車間ボタンで変えたときに画面が追従しない'
   assert _literal(MICI_PERSONALITY_PY, 'PERSONALITY_LABELS') == ("more aggressive", "aggressive", "standard", "relaxed")
   assert _literal(MICI_PERSONALITY_PY, 'PERSONALITY_VALUES') == (3, 0, 1, 2), '表示と保存値 (enum 番号) の対応が崩れた'
+  # 12-04 追従: 走行画面の車間バー (上流 #39456 で新設、3 本)。上流の式 personality + 1 のままだと moreAggressive (3) が
+  # relaxed と同じ 3 本 = 一番離す表示になる。上流は同時に mici の personality 変更アラートも消した (#39327) ので、
+  # 画面で段を読めるのはこのバーだけ
+  assert 'bars = 0 if personality == MORE_AGGRESSIVE else personality + 1' in _read('openpilot/selfdrive/ui/mici/onroad/long_indicator.py'), \
+    '車間バーが moreAggressive を一番離す段として描く (上流の式のまま)'
   # 10-10: more aggressive だけ巡航の加速上限 1.25 倍。10-19 追従で一度外したが、PLN-9 で旧版テーブルごと戻した
   assert _literal(LONG_PLANNER_PY, 'MORE_AGGRESSIVE_ACCEL_SCALE') == 1.25
   assert 'personality == log.LongitudinalPersonality.moreAggressive' in _read(LONG_PLANNER_PY)
@@ -436,6 +460,30 @@ def test_pln9_e2e_only_caps_when_decelerating():
     'e2e を条件付きで候補に足す形が崩れた'
   assert 'if e2e_should_stop or e2e_accel < E2E_DECEL_GATE:' in src, 'e2e の止まれ判定で候補に入れる条件が落ちた (停止に必須)'
   assert "sm['controlsState'].curvature" in src, 'カーブ中の総加速度制限 (旧版) が落ちた'
+  # 12-04 追従: 上流 #39266 は巡航候補に 1 秒フィルタ (smooth_value) を入れた。GS の巡航候補は旧版テーブル + ジャーク制限のまま
+  # にしてある (入れると立ち上がりが遅くなる = user 10-20「発車後アクセルが弱い」の向き)。下限の a_target_prev (#39127) は上流どおり
+  assert 'smooth_value(' not in src, '巡航候補に上流の 1 秒フィルタが入った = 加速の立ち上がりが遅くなる。入れるなら user に確認'
+  assert re.search(r'get_cruise_accel\(v_cruise, v_ego, a_cruise_prev, prev_output_a_target, self\.dt,\s*\n\s*personality,', src), \
+    '巡航候補の呼び出しが GS の形でない (今の指令からの立ち上げ / personality / カーブ制限のどれかが落ちた)'
+  assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature)' in src, '巡航候補の目標が旧版テーブルを通っていない'
+  # 12-04 追従: 上流 #39307 のカーブ減速 (curve_offset) を e2e に足すと GS の門と噛み合わない。新旧の planner を同じ入力で回すと、
+  # lead なしで -0.3 から -2.0 へ 1 フレームで落ち (足した値が E2E_ACCEL_PATH_GATE を割って PLN-11c の床が外れる)、lead ありでは
+  # 普段候補に無い e2e が min を取って指令が 1.0 前後落ちた。⇒ GS では使わない (カーブは SCC Vision と巡航候補の総加速度制限)
+  assert "output_a_target_e2e = sm['modelV2'].action.desiredAcceleration\n" in src, \
+    'e2e 候補にモデルの値以外が足されている (上流のカーブ減速を戻すなら、門の後ろで足す形に設計し直すこと)'
+  assert 'self.curve_speed.update(' not in src, '上流のカーブ減速が planner で動いている = PLN-9 / PLN-11c の門と噛み合わない'
+  # 12-04 追従: 上流の加速ブーストは、モデルが止まれ (action.shouldStop) と言っている間は乗せない (旧 sunnypilot ブーストと同じ
+  # 条件)。PLN-10 がモデルの止まれを外して出るときは、これで PLAN_GO_ACCEL の 0.5 のままになる (乗せると 0.9)。
+  # 非有限は捨てて作り直す: 上流のフィルタは NaN を 1 枚食うと e2e 候補が min から外れたまま、+inf だとブースト最大のまま固着する。
+  # +inf は戻り値が有限なので、フィルタの中身も見ること
+  boost = (r'if not np\.all\(np\.isfinite\(\[boosted_a_target_e2e, self\.accel_boost\.plan_ahead_filter\.x, ' +
+           r'self\.accel_boost\.bias_filter\.x\]\)\):\s*\n\s*self\.accel_boost\.reset\(\)\s*\n' +
+           r"\s*elif not sm\['modelV2'\]\.action\.shouldStop:\s*\n\s*output_a_target_e2e = boosted_a_target_e2e")
+  assert re.search(boost, src), \
+    '加速ブーストの受け方が崩れた (モデルが止まれの間に乗る / 非有限で固着する)'
+  ab = _read('openpilot/selfdrive/controls/lib/accel_boost.py')
+  assert 'self.plan_ahead_filter' in ab and 'self.bias_filter' in ab, \
+    '上流の AccelBoost のフィルタ名が変わった = planner の非有限ガードが AttributeError で plannerd ごと落ちる'
 
 
 def test_pln10_plan_go_survives():
@@ -521,7 +569,31 @@ def test_tailscale_unit_restored_after_agnos_update():
   assert '/data/tailscale/tailscaled.service.installed' in body, '保全版 unit を使っていない'
   assert '/data/tailscale/systemd/tailscaled.service' not in body, '配布物のオリジナル (/usr/sbin を指す別物) を使っている'
   assert 'remount,rw /' in body and 'remount,ro /' in body, 'AGNOS の / は ro。rw にして cp し、ro に戻す'
-  assert 'systemctl enable --now tailscaled' in body
+  # 12-04: enable は /etc/systemd/system/*.wants/ に symlink を作るので / が rw の間にやる。ro に戻してからだと enable が
+  # 失敗し、次の起動からは cmp が一致して関数が何もせずに抜けるので、二度と直らない
+  i_rw, i_enable, i_ro, i_start = (body.index(s) for s in ('remount,rw /', 'systemctl enable tailscaled', 'remount,ro /',
+                                                           'systemctl start tailscaled'))
+  assert i_rw < i_enable < i_ro < i_start, 'enable は / が rw の間に、start は ro に戻してから'
+
+
+def test_panda_sconscript_builds_the_current_firmware_layout():
+  """12-04 追従: GS のファームは c4 で scons して焼く。`panda/SConscript` は GS が持ち込んだファイル (上流の配布ブランチは
+  prebuilt だけでビルドスクリプトを含まない) なので、上流が panda のソース構成を変えても衝突にならず、古いまま残る。
+
+  12-04 の上流 (safety の二重化・自己診断) で 3 か所ずれていて、そのままだと c4 でビルドが通らなかった:
+    - `GITVERSION` は `-D` で渡す文字列になった (旧 obj/gitversion.h の配列は誰も読まない) → 未定義でコンパイルエラー
+    - `board/stm32h7/self_test.s` (cpu_test / fpu_test) がリンク対象に要る → 未定義参照
+    - safety の 2 つのコピーを MPU 領域へ集めるリンカスクリプトが名前付きセクションを前提にしている → `-fdata-sections` が要る
+  ⚠ 追従のたびに、上流 panda (sunnypilot の submodule) の同じ版の SConscript と突き合わせること。
+  """
+  src = _read('panda/SConscript')
+  uses_gitversion = any('GITVERSION' in _read(p) for p in ('panda/board/main_comms.h', 'panda/board/flasher.h'))
+  if uses_gitversion:
+    assert '-DGITVERSION=' in src, 'ファームが GITVERSION マクロを読むのに SConscript が -D で渡していない'
+  if (REPO_ROOT / 'panda/board/stm32h7/self_test.s').exists():
+    assert 'env.Object("./board/stm32h7/self_test.s")' in src, 'self_test.s がリンク対象に無い (cpu_test / fpu_test が未定義参照)'
+  if '.bss.safety_a' in _read('panda/board/stm32h7/stm32h7x5_flash.ld'):
+    assert '"-fdata-sections"' in src, 'リンカスクリプトが名前付きセクションを集めるのに -fdata-sections が無い (ASSERT で落ちる)'
 
 
 def test_pln1_7_extra_stop_distance_survives():
@@ -858,6 +930,30 @@ def test_pandad_binary_carries_the_send_priority_patch():
     'pandad のバイナリが上流の配布版に戻っている = ソースが直っていても実機では E2 が効かない。' +
     'c4 で焼き直してこのファイルを差し替えること (手順は docstring)'
   )
+
+
+def test_panda_firmware_carries_the_gs_steer_limits():
+  """⚠⚠ GS のステア上限 (toyota.h の TOYOTA_GS_F_TORQUE_STEERING_LIMITS) は panda のファームに焼かれて初めて効く。
+
+  pandad と同じで、release は prebuilt の `panda/board/obj/*` を配る。追従で上流の配布版に戻ると、car 側 (values.py) は GS の値
+  (立ち上げ 17・戻し 45-50・誤差 900) でステア指令を出し続けるのに、ファームは上流の上限 (15 / 25 / 350) で判定するので、
+  超えた指令が全部 TX でブロックされる = **ステアが効かない状態で配ることになる**。
+  10-19 の追従ではこれを「1 段目は上流ファームで通信だけ戻し、2 段目で焼き直すまで走行しない」と口約束で運用した。
+  12-04 の追従まで、pandad には上の目印があるのにファームには無かった (参照の横断照合で指摘された)。
+
+  見分け方: ファームの ELF (-g 付き) には変数名が残る。GS のソースで焼いた ELF には下の 2 つの名前が入り、上流の配布版には
+  入らない (10-19 の GS 焼きと 11-25 / 12-03 の上流版で確認)。⚠ bin の中の版数文字列は GS 焼きでも `DEV-unknown-DEBUG` で、
+  見分けに使えない。
+  ⇒ 落ちたら c4 で焼き直し、`panda/board/obj/` の一式 (panda_h7.bin.signed・panda_h7/main.bin・main.elf、body も) をまとめて
+     差し替えること。ELF だけ・bin だけを替えない。`panda/SConscript` が今のソース構成でビルドできるかは
+     test_panda_sconscript_builds_the_current_firmware_layout が見ている。
+  """
+  elf = (REPO_ROOT / 'panda/board/obj/panda_h7/main.elf').read_bytes()
+  for name in (b'TOYOTA_GS_F_TORQUE_STEERING_LIMITS', b'toyota_raised_steer_limits'):
+    assert name in elf, (
+      'panda のファームが上流の配布版に戻っている = GS のステア上限が焼かれていない。このまま配ると GS のステア指令が' +
+      'ブロックされる。c4 で焼き直して panda/board/obj の一式を差し替えること (手順は docstring)'
+    )
 
 
 # ===========================================================================

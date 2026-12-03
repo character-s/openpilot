@@ -9,6 +9,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -128,10 +129,13 @@ def get_cruise_target(v_cruise, v_ego, personality=log.LongitudinalPersonality.s
   return float(np.clip(v_cruise - v_ego, A_CRUISE_MIN, max_accel))
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, personality=log.LongitudinalPersonality.standard, curvature=0.0):
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, personality=log.LongitudinalPersonality.standard, curvature=0.0):
+  # 12-04 追従: 上流 #39266 の 1 秒フィルタ (smooth_value) は入れていない。GS の巡航候補は旧版テーブル + ジャーク制限のまま (PLN-9)。
+  # 下限の a_target_prev (上流 #39127 = 設定速度を下げたときの遅れ取り) は上流どおり。GS は呼び出し側で a_cruise_prev を今の指令に
+  # 寄せている (下の PLN-9) ので、SCC / SLA が指令を書き換えない限り値は今までと変わらない
   target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
-  target_accel = float(np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
   return target_accel
 
@@ -163,6 +167,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = False
     self.dt = dt
     self.accel_boost = AccelBoost()
+    self.curve_speed = CurveSpeed(dt)
 
     self.v_desired_filter = FirstOrderFilter(init_v, V_DESIRED_RC, self.dt)
     self.e2e_path_accel = FirstOrderFilter(0.0, E2E_ACCEL_PATH_RC, self.dt)  # PLN-1_8
@@ -181,6 +186,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     LongitudinalPlannerSP.update(self, sm)
 
     v_ego = sm['carState'].vEgo
+    personality = sm['selfdriveState'].personality
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
     if sm['controlsState'].forceDecel:
@@ -198,6 +204,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
+      self.accel_boost.reset()
+      self.curve_speed.reset()
 
     # Prevent divergence, smooth in current v_ego
     # PLN-14: 減速を計画している間の低速は実速度へ速く寄せる (self.output_a_target はここでは前回の目標)
@@ -208,14 +216,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
+    prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
-    self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
+    self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
+      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
-    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality)
+      self.mpc.update(None, sm['radarState'], personality=personality)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
@@ -233,6 +243,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
+    # GS450h (12-04 追従): 上流 #39307 のカーブ減速 (6 秒先までに横 2.8 m/s^2 を超える予測で e2e に最大 -0.5 を足す) は使わない。
+    # 上流の式どおり e2e に足すと下の門と噛み合わない (新旧の planner を同じ入力で回して確認):
+    #   - lead なし: 足した値が E2E_ACCEL_PATH_GATE を割ると PLN-11c の床が外れ、-0.3 から -2.0 へ 1 フレームで落ちる
+    #   - lead あり: PLN-9 の門が開き、普段は候補に無い e2e (弱い加速 - 0.5) が min を取って指令が 1.0 前後落ちる
+    # カーブの減速は SCC Vision (PLN-6) と巡航候補の総加速度制限が受け持つ。上流も SCC Vision が ON なら同じ扱い
+    # (LongitudinalPlannerSP._update_curve_speed が NoCurveSpeed に差し替える)。入れるなら門の後ろで足す形に設計し直すこと
+    curve_offset = 0.0
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
@@ -277,16 +294,30 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # PLN-9: 巡航候補は前回 min を取っていなかったなら今の指令から立ち上げる (e2e -> 巡航の切替で指令が跳ねないように)。
     # ⚠ self.mpc.source は上の mpc.update() で上書きされるので、前回の選択は self.last_plan_source で持つ
     a_cruise_prev = self.a_cruise if self.last_plan_source == LongitudinalPlanSource.cruise else min(self.a_cruise, a_prev)
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, a_cruise_prev, self.dt,
-                                     sm['selfdriveState'].personality, sm['controlsState'].curvature)
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, a_cruise_prev, prev_output_a_target, self.dt,
+                                     personality, sm['controlsState'].curvature)
     # PLN-11a: 止まれは立ち上げ前の目標で判定する。停止中は指令 (e2e の止まれ) から立ち上げるので self.a_cruise も
     # 0.1 未満にいて、PLN-10 が止まれを外しても巡航候補が止まれを出し続け、PLN-3 の 1.5s の始まりが遅れていた
     # (user 10-20「lead なし発車の反応が前より遅い」)。上流の巡航候補は停止中も上限にいるので止まれを出さない。
     # forceDecel (v_cruise = 0) では目標が ~0 になり、今までどおり止まれを出す
-    cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, sm['selfdriveState'].personality,
-                                                              sm['controlsState'].curvature))
+    cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality, sm['controlsState'].curvature))
 
-    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
+    # 12-04 追従: 上流の加速ブースト (personality 別。計画が今の速度より先へ行くほど最大 +0.3 と加速の 2 割増し) は e2e 候補に乗る。
+    # GS では e2e が候補に入る場面 (減速・停止と 18km/h 未満) でしか効かない。
+    # ⚠ モデルが止まれ (action.shouldStop) と言っている間は乗せない。12-03 まで c4 で ON だった旧 sunnypilot ブーストと同じ条件。
+    #   PLN-10 がモデルの止まれを外して出るときは、これで PLAN_GO_ACCEL (穏やかに 0.5) のままになる (PLN-10 は赤での誤発進を
+    #   承知で入れた機能なので、そのときの強さは決めた値にしておく)。
+    #   旧ブーストと違う点 (新旧を同じ入力で回した実測、未調整): 旧は 1 m/s 未満では乗せず 2 m/s で全量だったが、上流の新ブーストは
+    #   止まっていても乗る = モデルが止まれを下ろしている発進は 0.5 でなく最大 0.9 で出る (3 m/s 到達が旧より 0.4-1.2 秒早い)。
+    #   モデルが止まれに転じると 1 フレームでブースト分 (最大 0.4) が抜ける (旧は 0.03 ずつ絞っていた)
+    # ⚠ 非有限は捨てて作り直す。modelV2.position が NaN / inf のフレームを 1 枚食うと上流のフィルタは固着する:
+    #   NaN なら以後 e2e 候補が min から黙って外れ (e2e の減速が効かなくなる)、+inf なら戻り値は有限のままブースト最大が乗り続ける。
+    #   ⇒ 戻り値だけでなくフィルタの中身も見る
+    boosted_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+    if not np.all(np.isfinite([boosted_a_target_e2e, self.accel_boost.plan_ahead_filter.x, self.accel_boost.bias_filter.x])):
+      self.accel_boost.reset()
+    elif not sm['modelV2'].action.shouldStop:
+      output_a_target_e2e = boosted_a_target_e2e
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)]
@@ -307,7 +338,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     longitudinalPlan = plan_send.longitudinalPlan
     longitudinalPlan.modelMonoTime = sm.logMonoTime['modelV2']
-    longitudinalPlan.processingDelay = (plan_send.logMonoTime / 1e9) - sm.logMonoTime['modelV2']
+    longitudinalPlan.processingDelay = (plan_send.logMonoTime - sm.logMonoTime['modelV2']) / 1e9
     longitudinalPlan.solverExecutionTime = self.mpc.solve_time
 
     longitudinalPlan.speeds = self.v_desired_trajectory.tolist()
@@ -319,7 +350,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.fcw = self.fcw
 
     longitudinalPlan.aTarget = float(self.output_a_target)
-    longitudinalPlan.accelBoost = float(self.accel_boost.total_boost)
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
 
