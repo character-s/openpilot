@@ -40,7 +40,9 @@ CEREAL_LOG_CAPNP = 'openpilot/cereal/log.capnp'
 # acados が生成した cost 関数。STOP_DISTANCE はここに焼き付いており、実機が見るのはこちら
 LONG_COST_C = 'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/long_cost/long_cost_y_fun.c'
 MODELD_PY = 'openpilot/sunnypilot/modeld_v2/modeld.py'
-CHESTNUT_POWER_PY = 'openpilot/sunnypilot/modeld_v2/chestnut_power_limit.py'
+# stock 側の modeld。パッケージ電力の既定 (AM_POWER_LIMIT) はここで決まり、modeld_v2 はこのモジュールを import する
+STOCK_MODELD_PY = 'openpilot/selfdrive/modeld/modeld.py'
+TINYGRAD_AMDEV_PY = 'tinygrad_repo/tinygrad/runtime/support/am/amdev.py'
 NNLC_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/nnlc/nnlc.py'
 TORQUE_EXT_BASE_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/latcontrol_torque_ext_base.py'
 SCC_VISION_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_control/vision_controller.py'
@@ -722,39 +724,33 @@ def test_gs_f_nnlc_model_is_present():
 # 4) modeld (chestnut / eGPU)
 # ===========================================================================
 
-def test_egpu_load_resilience_survives():
-  """chestnut の cold load は実測 80.3s。upstream 既定の 60s では必ず timeout する。"""
-  assert _literal(MODELD_PY, 'BIG_MODEL_TIMEOUT') == 150
-  assert _literal(MODELD_PY, 'EGPU_LOAD_ATTEMPTS') == 5
-  assert _literal(MODELD_PY, 'EGPU_LOCK_RETRY_WAIT') == 3.0
+def test_egpu_load_timeout_survives():
+  """chestnut の cold load は実測 80.3s。upstream 既定の 60s では必ず timeout する。
 
-
-def test_chestnut_power_limit_survives():
-  """パッケージ電力の上限 (09-16 追加)。
-
-  ⚠ stock は実測 **170W** で、GPU の定常が 48-50W なのに入力へ瞬間 116W を要求する
-  = PD 充電器の定格 (20V/5A) 超え ⇒ 給電が落ちて `Device hang detected` になる。
-  上流 #2023 が同型機で「無制限は 46s で毎回 hang / 60W cap で 0 件」を実測している。
-  ⚠⚠ **既定 80W**。⚠⚠ **0 を書けば stock に戻せる**退避先が消えていないこと
-  (`get_power_limit` の `<= 0` 分岐) — 実走で性能が落ちたとき c4 上のファイル 1 本で戻せることが要。
-  ⚠ 値は `/data/params_fork` 側に置く (openpilot の Params は manager 起動のたびに消える)。
+  ⚠ 12-04: ロック競合の再試行 (5 回 x 3 秒) は外した。1 回で落ちて manager の再起動 (restart_on_crash) が再試行を兼ねる。
   """
-  assert _literal(CHESTNUT_POWER_PY, 'DEFAULT_LIMIT_W') == 80
-  assert _literal(CHESTNUT_POWER_PY, 'POWER_LIMIT_MIN_W') == 40
-  assert _literal(CHESTNUT_POWER_PY, 'POWER_LIMIT_MAX_W') == 100
-  assert _literal(CHESTNUT_POWER_PY, 'KEY_POWER_LIMIT') == 'ChestnutPowerLimit'
-  assert _literal(CHESTNUT_POWER_PY, 'PARAM_DIR') == '/data/params_fork/d', 'openpilot の Params に戻すと manager 起動のたびに消える'
-  src = _read(MODELD_PY)
-  assert 'applied = apply_power_limit(limit)' in src, '電力上限の適用が big のロードから外れている'
-  assert _read(CHESTNUT_POWER_PY).count('limit_w <= 0') >= 1, 'stock (0) へ戻す分岐が消えている'
-  # ⚠⚠ 09-24: USB reset 直後の初回 open が `flush_tlb timeout` で落ちて適用が不発 → ModelState は次の open で
-  # 成功して **170W のまま**走り、1.5 分で Device hang。⇒ ModelState の後 (warmup の前) に掛け直しが要る。
-  make_big = src[src.index('def make_big'):]
-  make_big = make_big[:make_big.index('return m')]
-  assert re.search(r'if limit > 0 and applied != limit:\s*apply_power_limit\(limit\)', make_big), \
-    '不発時の掛け直しが消えた (USB reset 後の再ロードで 170W のまま走る)'
-  assert make_big.index('ModelState(') < make_big.rindex('apply_power_limit(limit)') < make_big.index('m.warmup()'), \
-    '掛け直しは「デバイスが開いた後 (ModelState の後) かつ最初の推論 (warmup) の前」でないと意味が無い'
+  assert _literal(MODELD_PY, 'BIG_MODEL_TIMEOUT') == 150
+  assert 'loader.join(BIG_MODEL_TIMEOUT)' in _read(MODELD_PY), 'big のロード待ちが BIG_MODEL_TIMEOUT でなくなった'
+
+
+def test_upstream_power_cap_is_what_we_rely_on():
+  """パッケージ電力の上限は上流の既定 (100W) に任せている。GS 独自の制限 (09-16 の 80W) は 12-04 に外した。
+
+  ⚠ 上限が無い stock は実測 **170W** で、GPU の定常が 48-50W なのに入力へ瞬間 116W を要求する
+  = PD 充電器の定格 (20V/5A) 超え ⇒ 給電が落ちて `Device hang detected` になる (上流 #2023 が同型機で
+  「無制限は 46s で毎回 hang / 60W cap で 0 件」を実測)。
+  外した根拠: route 162-171 (13 時間) の `chestnutState.powerLimitW` は上流の 100W で、hang は 0 件だった。
+  ⚠⚠ ここが落ちたら **上流が既定を外したか値を変えた**。GS 側に制限を戻すかを判断すること
+  (戻すなら 12-04 の取り込みコミット 1b6289cec0 までは `chestnut_power_limit.py` とその呼び出しがある)。
+  ⚠ c4 上の `/data/params_fork/d/ChestnutPowerLimit` はもう誰も読まない (残っていても無害)。
+  """
+  assert re.search(r"os\.environ\.setdefault\('AM_POWER_LIMIT', '100'\)", _read(STOCK_MODELD_PY)), \
+    '上流の電力上限の既定が消えた / 値が変わった'
+  # 既定は stock modeld の import で入る。modeld_v2 がそのモジュールを import しなくなると上限なしで走る
+  assert 'from openpilot.selfdrive.modeld.modeld import' in _read(MODELD_PY), \
+    'modeld_v2 が stock modeld を import しなくなった (AM_POWER_LIMIT の既定が入らない)'
+  assert re.search(r'getenv\("AM_POWER_LIMIT", 0\.0\)\) > 0: self\.smu\.set_power_limit\(max_power\)', _read(TINYGRAD_AMDEV_PY)), \
+    'tinygrad がデバイス初期化で AM_POWER_LIMIT を掛けなくなった'
 
 
 def test_crash_exit_skips_tinygrad_finalize():
@@ -762,15 +758,16 @@ def test_crash_exit_skips_tinygrad_finalize():
 
   普通に raise すると atexit の tinygrad `Device.finalize()` が、ハングした / 直前に reset した GPU に
   timeout 待ちを積み上げる。manager は exitcode が出るまで再起動できない ⇒ eGPU を開いていたら
-  snapshot と reset の **後で** `os._exit` する。⚠ 順序が逆だと診断ログと USB reset を失う。
+  例外の記録と reset の **後で** `os._exit` する。⚠ 順序が逆だと traceback と USB reset を失う。
+  ⚠ 12-04: 落ちる直前のスナップショット (stdio / dmesg / chestnut) は外した。
   """
   src = _read(MODELD_PY)
   main = src[src.index('if __name__ == "__main__":'):]
   assert '"AMD" in Device._opened_devices' in main and 'os._exit(1)' in main, \
     'crash 時に interpreter の後始末を飛ばしていない (終了に ~5 分かかり big が戻らない)'
   # ⚠ 10-08 追従: 上流が sentry を廃止したので、crash の記録は cloudlog.exception に変わった
-  for step in ('cloudlog.exception("modeld exception")', 'save_chestnut_snapshot("-crash")', 'reset_chestnut()'):
-    assert main.index(step) < main.index('os._exit(1)'), f'{step} より先に os._exit している (診断/復帰を失う)'
+  for step in ('cloudlog.exception("modeld exception")', 'reset_chestnut()'):
+    assert main.index(step) < main.index('os._exit(1)'), f'{step} より先に os._exit している (記録/復帰を失う)'
 
 
 def test_long_smooth_cap_survives():
@@ -1211,8 +1208,12 @@ def test_modeld_nonfinite_output_is_capped():
 def test_modeld_keeps_raise_and_restart_instead_of_small_fallback():
   """09-01 user 判断: 上流の「big 失敗 → small へ降格して走り続ける」は採らない。
 
-  big と small の実力差が大きい。ロード失敗 = snapshot + reset_chestnut + **raise** → manager が
+  big と small の実力差が大きい。ロード失敗 = reset_chestnut + **raise** → manager が
   再起動 (上のテスト) で big のまま復帰する。⚠ 追従で上流の降格経路が戻ると raise しないので気付けない劣化。
+
+  ⚠ 12-04 に絞った: route 159-171 (約 20 時間) で 1 度も動いていなかったロードの再試行・自己復旧 (c4 の自動再起動)・
+  落ちる直前のスナップショットを外した。残しているのは「降格しない」本体と、hang 後に big へ戻るための
+  USB リセット・即死 (`os._exit`)・非有限の 1 枚捨て。
   """
   src = _read(MODELD_PY)
   assert re.search(r'raise RuntimeError\(f"eGPU model load failed', src), \
@@ -1224,16 +1225,22 @@ def test_modeld_keeps_raise_and_restart_instead_of_small_fallback():
   # 「big のロードに失敗した」フラグとして put/remove するようになった (stock modeld.py も同型)。
   # GS も raise する前に立てるので路線とは矛盾しない ⇒ param 名を見張りに使うのはやめ、
   # 降格の実体 (small_model / falling back) で判定する。
-  for name in ('reset_chestnut', 'save_dmesg_snapshot', 'capture_stdio', 'save_stdio_snapshot'):
-    assert re.search(rf'\b{name}\(', src), f'modeld.py が {name}() を呼んでいない (診断/復帰の経路が落ちた)'
-  assert re.search(r'def _load_with_retry\(', src) and re.search(r'_load_with_retry\(make_big\)', src), \
-    '_load_with_retry が定義されていない、または big のロードに使われていない'
+  # ロード失敗: USB をリセットしてから落ちる (ハングした GPU は殺し直すだけでは戻らない)
+  load_fail = src[src.index('if model is None:'):]
+  load_fail = load_fail[:load_fail.index('raise RuntimeError(f"eGPU model load failed')]
+  assert 'reset_chestnut()' in load_fail, 'ロード失敗で USB リセットをせずに落ちている (再ロードしても戻らない)'
+  # 上流の「onroad を 1 回入れ直して再試行」は GS では使わない (manager の再起動が兼ねる)。混ざると二重になる
+  assert 'params.put_bool("ChestnutRetry"' not in src and 'params.put_bool("OnroadCycleRequested"' not in src, \
+    '上流の onroad 入れ直し経路が混ざった'
+  # 走行中の例外を握る try が model.run の周りに戻っていないこと (上流はここで握って降格する)
+  assert re.search(r'\n    send_chestnut = \(chestnut_state is not None and[^\n]*\n[^\n]*\n    model_output = model\.run\(', src), \
+    'model.run が例外を握る try の中に戻った / 呼び出しの形が変わった'
 
 
 GS_MODELD_HELPERS = [
-  'chestnut_device_path', 'reset_chestnut', 'save_dmesg_snapshot', 'capture_stdio', 'save_stdio_snapshot',
-  'USBDEVFS_RESET', 'GPU_FAULT_MARKERS', 'CRASH_DIR',
-  '_write_crash_file',  # 09-26: hardwared の stall watchdog も書き出しに使う
+  'chestnut_device_path', 'reset_chestnut', 'USBDEVFS_RESET',
+  # 09-26: hardwared の stall watchdog が書き出しに使う (12-04: modeld はもう使わない)
+  'save_dmesg_snapshot', 'CRASH_DIR', '_write_crash_file',
 ]
 
 

@@ -134,7 +134,7 @@ def generate_queues_and_npy(input_shapes: dict, frame_skip: int, device: str | N
   #    modeld を起動した瞬間に tinygrad が AMD backend を open しに行く (upstream #1964 の真因。
   #    sunnypilot #2033 / tinygrad #18205 で修正中)。cold boot では PCIe のリンクトレーニングと競合して
   #    失敗し、**flock と USB claim を掴んだまま解放しない** ⇒ 数秒後の本番 load が自分自身の fd で
-  #    ブロックされ、`_load_with_retry` のリトライでは原理的に救えない (09-17 に実車で 45 分ハマった)。
+  #    ブロックされ、ロードをやり直しても原理的に救えない (09-17 に実車で 45 分ハマった)。
   #    ⇒ **実際に使う直前まで Device.DEFAULT に触らない**。
   device = device or Device.DEFAULT
   road_key, _ = _detect_vision_keys(input_shapes)

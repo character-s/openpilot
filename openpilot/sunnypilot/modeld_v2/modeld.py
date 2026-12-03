@@ -22,8 +22,7 @@ from setproctitle import setproctitle
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import COMMA_HARDWARE
-from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut, reset_chestnut, save_dmesg_snapshot, capture_stdio, save_stdio_snapshot
-from openpilot.selfdrive.modeld.helpers import save_chestnut_snapshot
+from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut, reset_chestnut
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.services import SERVICE_LIST
@@ -48,9 +47,6 @@ from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
-from openpilot.sunnypilot.modeld_v2.chestnut_power_limit import apply_power_limit, get_power_limit
-from openpilot.sunnypilot.modeld_v2.chestnut_selfheal import (is_self_locked, note_load_failure,
-                                                              note_load_success, request_reboot)
 from openpilot.sunnypilot.modeld_v2.light_frame import get_light_warp_matrix
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
@@ -69,109 +65,10 @@ BIG_MODEL_TIMEOUT = 150  # GS450h: chestnut cold load is ~80s, upstream's 60s al
 # ⚠ cap, not a fixed value. ⚠ long_delay already adds LONG_SMOOTH_SECONDS - do not compensate twice.
 LONG_SMOOTH_SECONDS_MAX = 0.15
 
-# GS450h: tinygrad takes /tmp/am_usb:*.lock with LOCK_EX|LOCK_NB; the only other taker is a previous
-# modeld instance still exiting, so a short retry loop is the fix (see _load_with_retry).
-EGPU_LOAD_ATTEMPTS = 5  # total attempts, not retries
 # GS450h (11-21 Fable review): 非有限の出力は 1 フレーム捨てて走り続けるが、連続したら自分で落ちる。
 # 上限が無いと、GPU 側の状態が壊れて毎フレーム NaN になったとき modeld は生きたまま何も publish しなくなる
 # (manager からは正常に見えるので再起動されない)。落ちれば restart_on_crash が big を取り直す。
 NONFINITE_MAX_FRAMES = 10  # 20Hz で 0.5 秒
-EGPU_LOCK_RETRY_WAIT = 3.0  # [s] between attempts (attempts x wait must stay well inside BIG_MODEL_TIMEOUT)
-
-
-def _is_lock_contention(e: BaseException) -> bool:
-  # the real error is nested inside an ExceptionGroup, so match on the rendered text
-  return "Failed to acquire lock file" in repr(e)
-
-
-def _egpu_lock_holder() -> str:
-  """Who is holding the am_usb lock. Diagnosis only - never raises.
-
-  ⚠ `fuser` は「ファイルを開いているプロセス」しか教えてくれない。tinygrad の `flock_acquire` は `os.open`
-  してから flock するので、flock に失敗しても fd は開いたまま残る = 開いているだけと保持を区別できない。
-  flock を実際に保持しているかは `/proc/locks` にしか出ないので、3 つを分けて出す:
-
-    my_fds        自分が開いている lock ファイルの fd (漏れの数)
-    flock_held_by flock を実際に保持している PID (me / other)
-    fuser         開いているだけのプロセス一覧
-  """
-  import glob
-  import subprocess
-  try:
-    locks = glob.glob("/tmp/am_usb:*.lock")
-    if not locks:
-      return "no lock file"
-    me = os.getpid()
-    parts = [f"pid={me}"]
-
-    mine = []
-    for fd in os.listdir(f"/proc/{me}/fd"):
-      try:
-        if "am_usb" in os.readlink(f"/proc/{me}/fd/{fd}"):
-          mine.append(fd)
-      except OSError:
-        pass
-    parts.append(f"my_fds={mine}")
-
-    inodes = set()
-    for path in locks:
-      try:
-        inodes.add(os.stat(path).st_ino)
-      except OSError:
-        pass
-    held = []
-    with open("/proc/locks") as f:
-      for line in f:
-        # 例: "1: FLOCK  ADVISORY  WRITE 1234 08:01:12345 0 EOF"
-        # ⚠ "2: -> FLOCK ..." はロック待ちの行で保持者ではない (潰して読むと待っている自分を保持者と誤読する)。
-        raw = line.split()
-        waiting = len(raw) > 1 and raw[1] == "->"
-        cols = (raw[:1] + raw[2:]) if waiting else raw
-        if len(cols) < 6 or cols[1] != "FLOCK":
-          continue
-        ino = cols[5].rsplit(":", 1)[-1]
-        if ino.isdigit() and int(ino) in inodes:
-          # ⚠ PID だけだと後から誰か分からない (保持者が modeld とは限らない) ので comm を一緒に採る。
-          try:
-            with open(f"/proc/{cols[4]}/comm") as cf:
-              comm = cf.read().strip()
-          except OSError:
-            comm = "gone"
-          held.append(f"{cols[4]}({'me' if cols[4] == str(me) else 'other'}:{comm}:{'WAIT' if waiting else 'HELD'})")
-    parts.append(f"flock_held_by={held or 'nobody'}")
-
-    out = subprocess.run(["fuser", "-v"] + locks, capture_output=True, text=True, timeout=5)
-    parts.append("fuser=" + (" ".join((out.stdout + out.stderr).split())[:150] or "nobody"))
-    return " ".join(parts)
-  except Exception:
-    return "unknown"
-
-
-def _load_with_retry(make_model, attempts: int = EGPU_LOAD_ATTEMPTS, wait: float = EGPU_LOCK_RETRY_WAIT):
-  """Call make_model up to `attempts` times, retrying only on am_usb lock contention.
-
-  Returns (model, error); model is None when every attempt failed.
-
-  ⚠⚠ 返すのは 1 回目の例外。tinygrad は候補インターフェースを順に試し、1 つ目で am_usb ロックを取ったまま
-  初期化に失敗すると 2 つ目以降が自分の残したロックとぶつかるので、最後の例外を返すと本当の失敗理由が
-  毎回「ロック競合」に化ける。
-  """
-  first: Exception | None = None
-  cloudlog.warning(f"eGPU load starting (lock holder before: {_egpu_lock_holder()})")
-  for attempt in range(1, attempts + 1):
-    try:
-      return make_model(), None
-    except Exception as e:  # an unhandled exception in the load thread would die silently
-      if first is None:
-        first = e
-        # ⚠ ExceptionGroup は repr だと 1 行に潰れる (経路ごとの原因はサブ例外の traceback にしか無い) ので 1 回目だけ全部展開する。
-        cloudlog.error("eGPU load attempt 1 failed:\n" + "".join(traceback.format_exception(e)))
-      if not _is_lock_contention(e) or attempt == attempts:
-        break
-      cloudlog.warning(f"eGPU lock held (attempt {attempt}/{attempts}), retry in {wait}s (holder: {_egpu_lock_holder()})")
-      time.sleep(wait)
-  cloudlog.error(f"eGPU model load failed (lock holder: {_egpu_lock_holder()})")
-  return None, first
 
 
 def _pkl_exists(path):
@@ -453,7 +350,7 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  # 10-19 upstream: ケーブルが繋がっていれば enumerate 前でも chestnut 扱いにし、make_big の wait_for_chestnut で待つ
+  # 10-19 upstream: ケーブルが繋がっていれば enumerate 前でも chestnut 扱いにし、load_big の wait_for_chestnut で待つ
   CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and (chestnut_present() or cable_connected())
   cloudlog.event("modeld eGPU decision", chestnut=CHESTNUT, present=chestnut_present(),
                  bundle=getattr(get_active_bundle(chestnut=CHESTNUT), 'internalName', None),
@@ -498,59 +395,38 @@ def main(demo=False):
 
   model = None
   if CHESTNUT:
-    result: list = []
-
-    def make_big():
-      # the cable is detected before chestnut enumerates (10-19 upstream)。⚠ 電力制限は開ける前提なので先に待つ
-      wait_for_chestnut()
-      # GS450h: 転送と推論の前にパッケージ電力を絞る。stock の 170W はブースト時に入力へ
-      # 瞬間 116W を要求し、PD 充電器の定格を超えて給電が落ちる (chestnut_power_limit 参照)。
-      # ⚠ 失敗しても続行する (絞れなくても従来どおり動く)。効いたかは chestnutState.powerLimitW で見る。
-      limit = get_power_limit()
-      applied = apply_power_limit(limit)
-      m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
-      # ⚠⚠ USB reset 直後の初回 open は `flush_tlb timeout` で落ちることがあり、そのとき上の適用は不発のまま
-      # ModelState が次の open で成功する = **stock 170W で走る** (09-24 実車: 不発 → 1.5 分後に Device hang)。
-      # デバイスが確実に開いた今、効いていなければもう一度掛ける (warmup = 最初の推論より前)。
-      if limit > 0 and applied != limit:
-        apply_power_limit(limit)
-      m.warmup()
-      return m
-
-    def load():
-      result.append(_load_with_retry(make_big))
-
-    loader = threading.Thread(target=load, daemon=True)
+    big_model = None
+    def load_big():
+      nonlocal big_model
+      try:
+        # the cable is detected before chestnut enumerates (10-19 upstream)
+        wait_for_chestnut()
+        # パッケージ電力の上限は上流に任せる (stock modeld の AM_POWER_LIMIT=100 を tinygrad がデバイスを開くときに掛ける)。
+        # GS 独自の 80W 制限 (09-16) は 12-04 に外した: route 162-171 の chestnutState.powerLimitW は 100W で、hang は 0 件。
+        m = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=True)
+        m.warmup()
+        big_model = m
+      except Exception:
+        cloudlog.exception("chestnut load failed")
+    loader = threading.Thread(target=load_big, daemon=True)
     loader.start()
-    loader.join(BIG_MODEL_TIMEOUT + (EGPU_LOAD_ATTEMPTS - 1) * EGPU_LOCK_RETRY_WAIT)
+    loader.join(BIG_MODEL_TIMEOUT)
     # read the result exactly once: the thread may still be running after a timeout, and a model
     # that finishes loading late must not swap in mid-drive
-    model, load_err = result[0] if result else (None, None)
+    model = big_model
     params.put_bool("ChestnutActive", model is not None)
     if model is None:
-      why = repr(load_err) if load_err else f"no result after {BIG_MODEL_TIMEOUT}s"
-      # GS450h: 落ちる直前のカーネルログを残す (再起動で dmesg が消えるため)。
-      save_stdio_snapshot("-loadfail")
-      save_dmesg_snapshot("-loadfail")
-      save_chestnut_snapshot("-loadfail")
       # GS450h: GPU がハングしたままだと何度ロードしても失敗する。USB をリセットしてから死ぬ (reset_chestnut 参照)。
       reset_chestnut()
-      # ⚠ 上流 (6831cf5e79) はここで small model へ降格して走り続けるが、GS 450h では採らない:
-      # big と small の実力差が大きく、restart_on_crash (倍々 backoff で回数では諦めない =
-      # ManagerProcess.reap_if_crashed) で big の再ロードを粘る方が良い (user 判断)。
+      # ⚠ 上流はここで onroad を 1 回入れ直し (ChestnutRetry)、それでも載らなければ small model へ降格して走り続けるが、
+      # GS 450h では採らない: big と small の実力差が大きいので、落ちて restart_on_crash (倍々 backoff で回数では
+      # 諦めない = ManagerProcess.reap_if_crashed) に big の再ロードを粘らせる (user 判断。09-17「small はいらない」)。
       # 再ロード中は bigModelLoading / bigModelFailed が engage を止める。
-      # ⚠⚠ ただし **粘る時間には上限を置く**。09-17 に「load 失敗 → crash → 再起動」が 30-150 秒おきに
-      # 45 分続き、openpilot が一度も使えなかった (#1964 の flock 自家中毒。復旧は c4 の再起動 =
-      # ロックはプロセスと一緒に消える)。⇒ 5 分粘っても載らなければ **c4 が自分で再起動して
-      # big を取り直す**。⚠ small へは降格しない (user 09-17「small はいらない」) — chestnut_selfheal 参照。
-      # ⚠ 粘る時間は原因で変える。**自分で flock を握ったまま弾かれている (#1964)** なら
-      #   modeld の再起動も USB reset も効かないと分かっているので長く粘る意味がない
-      #   (60s/2 回)。読めなければ GPU ハングの可能性を残して長い方 (300s/3 回) で見る。
-      if note_load_failure(self_locked=is_self_locked(_egpu_lock_holder())):
-        request_reboot()
-      raise RuntimeError(f"eGPU model load failed or timed out ({why})")
-    # ⚠ 連続失敗の記録と **自動再起動の累計** をここで捨てる (chestnut_selfheal 参照)。
-    note_load_success()
+      # ⚠ 12-04 に外したもの (route 159-171 の約 20 時間で 1 度も動いていなかった): ロック競合の再試行 (manager の再起動が
+      #   兼ねる)、5 分粘って載らなければ c4 を再起動する自己復旧、落ちる直前のスナップショット。
+      #   ⇒ 載らないまま粘り続けるときは c4 を手で再起動する (その間は engage できないだけで、手動運転は続く)。
+      # ⚠ 例外で失敗したなら直前に "chestnut load failed" の traceback がある。無ければ時間切れ。
+      raise RuntimeError(f"eGPU model load failed or timed out ({BIG_MODEL_TIMEOUT}s)")
   else:
     model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
 
@@ -768,7 +644,6 @@ def main(demo=False):
 
 if __name__ == "__main__":
   try:
-    capture_stdio()
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--demo', action='store_true', help='A boolean for demo mode.')
@@ -781,9 +656,6 @@ if __name__ == "__main__":
     # GS450h: eGPU で走っていたなら死ぬ直前に USB をリセットしておく (reset_chestnut 参照)。
     # manager 側の再起動 (restart_on_crash) と対で効く。
     try:
-      save_stdio_snapshot("-crash")
-      save_dmesg_snapshot("-crash")
-      save_chestnut_snapshot("-crash")
       if Params().get_bool("ChestnutActive"):
         reset_chestnut()
     except Exception:

@@ -1,10 +1,6 @@
-import collections
 import datetime
 import fcntl
-import io
-import json
 import os
-import struct
 import subprocess
 import sys
 import time
@@ -18,7 +14,8 @@ from openpilot.common.swaglog import cloudlog
 
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
 
-# 落ちたときのスナップショット置き場 (sentry の crash ログと同じ)。テストから差し替える。
+# スナップショット置き場 (sentry の crash ログと同じ)。テストから差し替える。
+# ⚠ 使うのは hardwared の stall watchdog だけ (modeld が落ちるときのスナップショットは 12-04 に外した)。
 CRASH_DIR = Path(Paths.crash_log_root())  # c4 では /data/community/crashes (PC では ~/.comma/community/crashes)
 
 
@@ -69,122 +66,11 @@ def _write_crash_file(kind: str, tag: str, text: str, note: str = "") -> Path:
   return path
 
 
-# GS450h: chestnutState の最後の 1 件。Device hang は前兆なく起きるので落ちる側で残す。
-# ⚠ rlog にも入るが回収して解析するまで見られない (09-15 は 4 回分を掘り出すのにセグメント逆算が要った)。
-#    crash ログの隣に置けば ssh 1 回で「落ちた瞬間の温度/電圧/電力/PCIe リンク」が読める。
-_last_chestnut_sample: dict | None = None
-
-
-def record_chestnut_sample(state, valid: bool) -> None:
-  """chestnutState を publish するたびに最後の値を憶える (save_chestnut_snapshot が使う)。
-
-  ⚠ modeld のループから毎回呼ばれる。例外を投げない・重い処理をしない。
-  """
-  global _last_chestnut_sample
-  try:
-    _last_chestnut_sample = {
-      "wallclock": datetime.datetime.now().isoformat(timespec="seconds"),
-      "monotonic": round(time.monotonic(), 3),
-      "valid": bool(valid),
-      "tempC": state.tempC,
-      "memoryTempC": state.memoryTempC,
-      "powerDrawW": state.powerDrawW,
-      "powerLimitW": state.powerLimitW,
-      "gpuUsagePercent": state.gpuUsagePercent,
-      "gpuClockMhz": state.gpuClockMhz,
-      "fanSpeedRpm": state.fanSpeedRpm,
-      "supplyVoltage": state.supplyVoltage,
-      "supplyCurrent": state.supplyCurrent,
-      "supplyFault": state.supplyFault,
-      "pcieLtssm": state.pcieLtssm,
-    }
-  except Exception:
-    pass
-
-
-def _probe_chestnut_now() -> dict:
-  """ハングした「後」に、GPU とブリッジがまだ応答するかをその場で読む (GS450h 追加)。
-
-  ⚠⚠ これが要る理由: Device hang では tinygrad の割り込み経路 (MMU fault / SQ エラー / RAS) が
-     **一件も発火しない** (09-15 に 10 回分の stdio を確認して判明)。つまり GPU は異常を報告せずに
-     黙って止まっている。落ちる「まで」の値は chestnutState にあるが、落ちた「後」を誰も見ていない。
-  切り分けの主眼:
-    - ASM (USB-PCIe ブリッジ) 側が読める & MMIO が読めない ⇒ **リンクは生きていて GPU だけ死んだ**
-    - ASM 側も読めない                                    ⇒ **接続ごと落ちた** (USB / ブリッジ / 給電)
-  ⚠ 読めないこと自体が情報なので、例外は握って "ERR ..." として残す。
-  ⚠ 死んだデバイスへの USB 転送はタイムアウト待ちになる。crash 経路専用 (通常ループから呼ばない)。
-  """
-  probe: dict = {}
-  try:
-    from tinygrad.device import Device
-    if "AMD" not in Device._opened_devices:
-      return {"note": "AMD device was never opened"}
-    iface = Device["AMD"].iface
-  except Exception as exc:
-    return {"err": f"device lookup failed: {exc!r}"}
-
-  # ① ブリッジ側。GPU が死んでいても USB が生きていればここは読める
-  try:
-    probe["pcieLtssm"] = iface.pci_dev.usb.read(0xB450, 1)[0]
-  except Exception as exc:
-    probe["pcieLtssm"] = f"ERR {exc!r}"
-  try:
-    # ⚠ usb が 2 段 (`pci_dev.usb.usb`)。ChestnutState._read_ina と同じ経路で読むこと。
-    volt, curr, fault = struct.unpack('<Hh?', bytes(iface.pci_dev.usb.usb.control_read(0xC0, 5)))
-    probe["supplyVoltage"], probe["supplyCurrent"], probe["supplyFault"] = volt, curr, fault
-  except Exception as exc:
-    probe["supply"] = f"ERR {exc!r}"
-
-  # ② GPU 本体の MMIO。ここが読めなければ GPU ごと無応答
-  try:
-    adev = iface.dev_impl
-    probe["ihRingReadPtr"] = adev.regIH_RB_RPTR.read()
-    probe["isErrState"] = bool(adev.is_err_state)
-  except Exception as exc:
-    probe["mmio"] = f"ERR {exc!r}"
-  return probe
-
-
-def _read_vehicle_12v() -> dict:
-  """車両 12V 系 (peripheralState) をその場で 1 件読む (GS450h 追加)。
-
-  ⚠⚠ これが要る理由: chestnutState の supplyVoltage は **XT60 入力 = PD 充電器の出力**で、
-     そこが 11.3V に落ちてハングした (09-15 実測)。だが「充電器が勝手に止まった」のか
-     「入力の 12V が落ちて充電器が保護に入った」のかは、車両側を見ないと分けられない。
-     シガーソケット経由なので接触・ヒューズ・配線の電圧降下が容疑者に残っている。
-  ⚠ modeld は peripheralState を購読していないので、crash 経路でその場で 1 件だけ取る。
-  """
-  try:
-    from openpilot.cereal import messaging
-    sock = messaging.sub_sock('peripheralState', timeout=300)
-    msg = messaging.recv_one_or_none(sock)
-    if msg is None:
-      return {"note": "no peripheralState"}
-    return {"voltage": msg.peripheralState.voltage, "current": msg.peripheralState.current}
-  except Exception as exc:
-    return {"err": repr(exc)}
-
-
-def save_chestnut_snapshot(tag: str = "") -> Path | None:
-  """ハングした瞬間の GPU テレメトリ + ハング後の応答性を crash ログの隣に残す (GS450h 追加)。
-
-  ⚠ 例外は投げない。保存できなくても modeld の終了処理を止めない。
-  """
-  snapshot: dict = {"last_sample": _last_chestnut_sample, "after_hang": _probe_chestnut_now(),
-                    "vehicle_12v_after_hang": _read_vehicle_12v()}
-  try:
-    return _write_crash_file("chestnut", tag, json.dumps(snapshot, indent=2, default=str))
-  except Exception:
-    cloudlog.exception("save_chestnut_snapshot failed")
-    return None
-
-
 def save_dmesg_snapshot(tag: str = "") -> Path | None:
-  """クラッシュ直前のカーネルログを crash ログの隣に残す (GS450h 追加)。
+  """カーネルログを crash ログの隣に残す (GS450h 追加)。呼ぶのは hardwared の stall watchdog。
 
-  ⚠ journald は永続化されていないので再起動で dmesg は消える。chestnut のハングが USB 層の出来事かは
-     カーネルログでしか判定できない (deviceState は約 2Hz で瞬断は写らない) ので、落ちる側で残す。
-  ⚠ 例外は投げない。保存できなくても modeld の終了処理を止めない。
+  ⚠ journald は永続化されていないので再起動で dmesg は消える。
+  ⚠ 例外は投げない。保存できなくても呼び出し元を止めない。
   """
   try:
     out = subprocess.run(["dmesg", "-T"], capture_output=True, text=True, timeout=10).stdout
@@ -237,115 +123,3 @@ def chestnut_compiled() -> bool:
   # the big model is only built for releases, in a dev checkout it's a git LFS pointer
   return path.is_file() and path.stat().st_size > 1024 and all(
     (MODELS_DIR / f'big_driving_warp_{size}_tinygrad.pkl').is_file() for size in ('1344x760', '1928x1208'))
-
-# ---- stdout/stderr のリングバッファ (GS450h 追加) ----
-
-# 直近の print を貯めるリング。capture_stdio() を呼ぶまでは None (= 何もしない)。
-_STDIO_RING: collections.deque | None = None
-
-# 保存時に「GPU が何を報告したか」として cloudlog にも上げる行の目印。
-# tinygrad ops_amd.py の interrupt_handler() が print する語 + ハング検出の文言。
-GPU_FAULT_MARKERS = ("sq_intr", "UTCL2", "IH (", "Wait timeout", "on_device_hang", "MEMVIOL",
-                     "ILLEGAL_INST", "EDC_FUE", "EDC_FED")
-
-
-class _StdioTee(io.TextIOBase):
-  """書き込みを元のストリームへ流しつつ、直近の行を手元のリングに残す。
-
-  ⚠ tinygrad の AMD-over-USB backend は GPU のエラー割り込み (MEMVIOL / UTCL2_FAULT 等) を print で
-     報告する (`ops_amd.py` の `interrupt_handler()`) が、modeld の stdout は manager の pty 経由で
-     どこにも残らず cloudlog には traceback しか流れない。種別を残すにはここで拾うしかない。
-  ⚠ 常時ファイルに書くのではなくリングに貯めるだけ。落ちたときだけ save_stdio_snapshot() で吐く。
-  """
-
-  def __init__(self, stream, ring: collections.deque):
-    self.stream = stream
-    self.ring = ring
-    self._partial = ""
-
-  def write(self, s: str) -> int:
-    try:
-      self.stream.write(s)
-    except Exception:
-      pass
-    try:
-      *lines, self._partial = (self._partial + s).split("\n")
-      self.ring.extend(lines)
-      if len(self._partial) > 4096:   # 改行が来ないまま膨らませない
-        self.ring.append(self._partial)
-        self._partial = ""
-    except Exception:
-      pass
-    return len(s)
-
-  def pending(self) -> str:
-    return self._partial
-
-  def flush(self) -> None:
-    try:
-      self.stream.flush()
-    except Exception:
-      pass
-
-  def writable(self) -> bool:
-    return True
-
-  def fileno(self) -> int:
-    return self.stream.fileno()
-
-  def isatty(self) -> bool:
-    try:
-      return self.stream.isatty()
-    except Exception:
-      return False
-
-  @property
-  def buffer(self):
-    return getattr(self.stream, "buffer", None)
-
-
-def capture_stdio(maxlen: int = 2000) -> None:
-  """print されるだけで捨てられている出力を、落ちたときに残せるよう手元に貯める。
-
-  ⚠ 二重に包まないよう、既に貯めていれば何もしない。
-  ⚠ 例外は投げない。これは modeld の起動時に呼ばれるので、失敗しても起動は続けさせる。
-  """
-  global _STDIO_RING
-  if _STDIO_RING is not None:
-    return
-  try:
-    ring: collections.deque = collections.deque(maxlen=maxlen)
-    sys.stdout = _StdioTee(sys.stdout, ring)
-    sys.stderr = _StdioTee(sys.stderr, ring)
-    _STDIO_RING = ring
-  except Exception:
-    # 落ちる寸前の保険が、modeld の起動を妨げては本末転倒。
-    cloudlog.exception("capture_stdio failed")
-
-
-def save_stdio_snapshot(tag: str = "") -> Path | None:
-  """リングに貯めた stdout/stderr を crash ログの隣に残す (GS450h 追加)。
-
-  ⚠ GPU の割り込みらしい行は cloudlog にも上げる。crash ファイルは回収し忘れるが、
-  swaglog は走行のたびに引いているので、そちらだけで種別が分かるようにしておく。
-
-  ⚠ 例外は投げない。保存できなくても modeld の終了処理を止めない。
-  """
-  if _STDIO_RING is None:
-    return None
-  try:
-    lines = list(_STDIO_RING)
-    for s in (sys.stdout, sys.stderr):
-      if isinstance(s, _StdioTee) and s.pending():
-        lines.append(s.pending())
-    if not lines:
-      return None
-
-    hits = [ln for ln in lines if any(m in ln for m in GPU_FAULT_MARKERS)]
-    if hits:
-      cloudlog.error(f"gpu faults before exit{tag}: {' | '.join(hits[-12:])[:2000]}")
-
-    return _write_crash_file("stdio", tag, "\n".join(lines), f" ({len(lines)} lines, {len(hits)} gpu faults)")
-  except Exception:
-    cloudlog.exception("save_stdio_snapshot failed")
-    return None
