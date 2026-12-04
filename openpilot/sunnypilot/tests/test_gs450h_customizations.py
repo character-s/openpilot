@@ -1448,3 +1448,134 @@ def test_mici_update_hash_first_survives():
   assert re.search(r'def __init__\(self, text: str, value: str = "", icon: .*scroll: bool = False,\s*\n\s*scroll_value: bool \| None = None(\)|, \*,)', src), \
     'BigButton.__init__ の scroll_value 引数が落ちている (software.py 側が TypeError で落ちる)'
   assert re.search(r'if self\._scroll or self\._scroll_value:', src), 'value 行のスクロール背景が落ちている'
+
+
+CLOCK_KICK_PY = REPO_ROOT / 'openpilot/system/hardware/clock_kick.py'
+HARDWARED_PY = REPO_ROOT / 'openpilot/system/hardware/hardwared.py'
+
+# route 189 (2026-12-04、big core の実クロックが出なかった走行) で selfdrivedLagging が出始めた時刻 [走り出しからの秒]
+_LAG_189 = (31.4, 64.9, 70.7, 72.5, 75.4, 77.0, 83.5, 110.7, 112.8, 116.7, 118.6, 120.6, 125.4, 127.2, 136.7, 140.6, 144.6, 146.7, 148.5, 150.6)
+
+
+def _load_clock_kick():
+  """clock_kick.py は重い import を関数の中に置いてあるので、デバイス側のスタックなしでそのまま読める。"""
+  import importlib.util
+  spec = importlib.util.spec_from_file_location('gs_clock_kick', CLOCK_KICK_PY)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def test_clock_kick_policy_fires_on_first_lagging():
+  """big core の実クロックが出ない状態からの自動復旧 (12-04): lagging を 1 回見たら 1 段下げて戻す、まだ続けば次は上げて戻す。
+
+  c4 の big core は走り出しにまれに「表示は 1689.6MHz、実際は 700-750MHz」になり、core 4 の運転系が 100Hz を割って
+  System Lagging が出続ける (11-02 route 122、12-04 route 189)。周波数の上限を 1 段動かして戻すと再起動なしで治る。
+  user 12-04「lagging 1 回で発動させてもいいかもね」: 正常な走行では selfdrivedLagging は 1 回も出ず、蹴りは 0.3 秒ほどで終わる。
+  """
+  ck = _load_clock_kick()
+  assert ck.MIN_SLOTS == 1
+  assert ck.COOLDOWN > ck.WINDOW, '蹴りが効くまでの間に出ていた lagging で、次の蹴りが入ってしまう'
+  p = ck.ClockKickPolicy()
+  p.reset(1000.0)
+  fired = [(s, d) for s in _LAG_189 if (d := p.update(1000.0 + s, True)) is not None]
+  # route 189 の時刻列: 最初の 31.4 秒で下げる。効かなかったとして 20 秒あけた次の lagging で上げる、また下げる、…
+  assert fired == [(31.4, 'down'), (64.9, 'up'), (110.7, 'down'), (136.7, 'up')], fired
+
+  # 走り出し 20 秒は数えない (起動直後は別の理由でも出る)
+  p.reset(0.0)
+  assert all(p.update(t, True) is None for t in (5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0, 19.0))
+  assert p.update(20.0, True) == 'down'
+
+  # 蹴りが効くまでの 1〜2 秒に出ていた lagging では、20 秒たっても次は入らない (直っている)
+  assert [p.update(t, True) for t in (20.5, 21.0, 21.5)] == [None, None, None]
+  assert all(p.update(21.5 + k, False) is None for k in range(1, 200))
+  assert p.kicks == 1
+
+  # 効いていない (20 秒の間も出続けた) ときは、明けた最初のメッセージで逆向きを試す。そのメッセージ自体は lagging でなくてもよい
+  p.reset(0.0)
+  assert p.update(30.0, True) == 'down'
+  assert all(p.update(30.0 + k, True) is None for k in range(1, 19))
+  assert p.update(50.0, False) == 'up'
+
+
+def test_clock_kick_policy_is_bounded():
+  """lagging が止まらなくても蹴るのは 1 走行 6 回まで・20 秒以上あける (別の原因の lagging で周波数を動かし続けない)。"""
+  ck = _load_clock_kick()
+  p = ck.ClockKickPolicy()
+  p.reset(0.0)
+  fired = [(t, d) for t in range(20, 620) if (d := p.update(float(t), True)) is not None]
+  assert [d for _, d in fired] == ['down', 'up', 'down', 'up', 'down', 'up'], fired
+  gaps = [b[0] - a[0] for a, b in zip(fired, fired[1:], strict=False)]
+  assert min(gaps) >= ck.COOLDOWN, gaps
+  # 次の走行では数え直す
+  p.reset(1000.0)
+  assert p.kicks == 0 and not p.slots and p.last_kick_t is None
+
+
+def test_clock_kick_moves_cap_one_step_and_back(tmp_path):
+  """蹴り = big cluster (policy4) の scaling_max_freq を隣の周波数にして 0.2 秒後に必ず元へ戻す。"""
+  ck = _load_clock_kick()
+  avail = [825600, 902400, 979200, 1056000, 1209600, 1286400, 1363200, 1459200, 1536000, 1612800, 1689600, 1766400, 1843200]
+  assert ck.neighbour_freq(1689600, avail, 'down') == 1612800
+  assert ck.neighbour_freq(1689600, avail, 'up') == 1766400
+  assert ck.neighbour_freq(825600, avail, 'down') is None
+  assert ck.neighbour_freq(1843200, avail, 'up') is None
+  assert ck.neighbour_freq(1700000, avail, 'down') is None, '表に無い上限は触らない'
+
+  ck.POLICY_DIR = str(tmp_path).replace('\\', '/')
+  (tmp_path / 'scaling_max_freq').write_text('1689600\n')
+  (tmp_path / 'scaling_available_frequencies').write_text(' '.join(str(f) for f in avail) + ' \n')
+  cap = f'{ck.POLICY_DIR}/scaling_max_freq'
+  calls, sleeps = [], []
+
+  def write(val, path):
+    calls.append((val, path))
+
+  assert ck.kick('down', write=write, sleep=sleeps.append) == (1689600, 1612800)
+  assert calls == [('1612800', cap), ('1689600', cap)] and sleeps == [ck.HOLD]
+  calls.clear()
+  assert ck.kick('up', write=write, sleep=sleeps.append) == (1689600, 1766400)
+  assert calls == [('1766400', cap), ('1689600', cap)]
+
+  # 途中で失敗しても上限は元に戻す
+  calls.clear()
+
+  def boom(_):
+    raise RuntimeError('interrupted')
+  with pytest.raises(RuntimeError):
+    ck.kick('down', write=write, sleep=boom)
+  assert calls[-1] == ('1689600', cap), calls
+
+  # 隣が無ければ何も書かない
+  (tmp_path / 'scaling_max_freq').write_text('825600\n')
+  calls.clear()
+  assert ck.kick('down', write=write, sleep=sleeps.append) is None and calls == []
+
+
+def test_clock_kick_thread_registered_and_never_kills_hardwared(monkeypatch):
+  """hardwared はスレッドが 1 本でも死ぬと全体が終わる。復旧スレッドは中で何が起きても死なない。"""
+  import sys
+  import threading
+  import types
+
+  src = _read(HARDWARED_PY)
+  assert 'from openpilot.system.hardware.clock_kick import clock_kick_thread' in src, 'hardwared から復旧スレッドの import が落ちている'
+  assert 'threading.Thread(target=clock_kick_thread, args=(end_event,))' in src, 'hardwared が復旧スレッドを起動していない'
+
+  logged = []
+  fake_log = types.SimpleNamespace(exception=logged.append, event=lambda *a, **k: None)
+  for name in ('openpilot', 'openpilot.common'):
+    monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or types.ModuleType(name))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', types.SimpleNamespace(cloudlog=fake_log))
+
+  ck = _load_clock_kick()
+
+  def boom(_end_event):
+    raise RuntimeError('socket failed')
+  ck._run = boom
+  ev = threading.Event()
+  ev.set()
+  ck.clock_kick_thread(ev)   # 例外を外へ出さず、end_event まで待って戻る
+  assert logged == ['clock_kick_thread stopped']
+  assert "str(e.name) == 'selfdrivedLagging'" in _read(CLOCK_KICK_PY), 'modeldLagging など別の lagging では動かさない'
