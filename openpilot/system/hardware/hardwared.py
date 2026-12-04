@@ -29,9 +29,6 @@ from openpilot.system.hardware.power_monitoring import PowerMonitoring
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
-from openpilot.system.hardware.stall_watchdog import StallWatchdog
-from openpilot.system.hardware.lag_snapshot import LagSnapshot
-from openpilot.selfdrive.modeld.helpers import _write_crash_file, save_dmesg_snapshot
 from openpilot.common.version import terms_version, training_version, get_build_metadata, terms_version_sp
 
 ThermalStatus = log.DeviceState.ThermalStatus
@@ -262,17 +259,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   onroad_conditions["not_tici"] = not is_unsupported_combo
   set_offroad_alert_if_changed("Offroad_TiciSupport", is_unsupported_combo, extra_text=build_metadata.channel)
 
-  # GS450h: このループが ~7.5s 止まって deviceState が途切れ、commIssue で強制解除される (09-21 / 09-25)。
-  # 止まった瞬間の Python スタック / カーネル側の待ち場所 / dmesg を crash 置き場に残す (stall_watchdog.py)。
-  stall_watchdog = StallWatchdog("hardwared", log_event=cloudlog.event,
-                                 write_report=lambda text: _write_crash_file("hwstall", "", text),
-                                 save_dmesg=lambda: save_dmesg_snapshot("-hwstall"))
-  stall_watchdog.start()
-  # GS450h: System Lagging が続いたブートの状態 (dmesg / 実クロック等) と、比べる平常時の値を残す (lag_snapshot.py)。
-  lag_snapshot = LagSnapshot(log_event=cloudlog.event)
-
   while not end_event.is_set():
-    stall_watchdog.beat()
     sm.update(PANDA_STATES_TIMEOUT)
 
     pandaStates = sm['pandaStates']
@@ -445,8 +432,6 @@ def hardware_thread(end_event, hw_queue) -> None:
       started_ts = None
       if off_ts is None:
         off_ts = time.monotonic()
-
-    lag_snapshot.update(time.monotonic(), started_ts, sm['selfdriveState'].alertType.startswith('selfdrivedLagging'))
 
     # Offroad power monitoring
     voltage = None if peripheralState.pandaType == log.PandaState.PandaType.unknown else peripheralState.voltage

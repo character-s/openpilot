@@ -1,7 +1,5 @@
-import datetime
 import fcntl
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -9,14 +7,9 @@ from pathlib import Path
 from openpilot.common.hardware import AGNOS
 from openpilot.common.hardware.usb import CHESTNUT_USB_PRODUCT, USB_DEVICES_PATH, is_chestnut_usb_id
 from openpilot.common.hardware.usb import read_int
-from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
 
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
-
-# スナップショット置き場 (sentry の crash ログと同じ)。テストから差し替える。
-# ⚠ 使うのは hardwared の stall watchdog だけ (modeld が落ちるときのスナップショットは 12-04 に外した)。
-CRASH_DIR = Path(Paths.crash_log_root())  # c4 では /data/community/crashes (PC では ~/.comma/community/crashes)
 
 
 def modeld_pkl_path(chestnut: bool):
@@ -55,30 +48,6 @@ USBDEVFS_RESET = 0x5514
 def _chestnut_devnode(d: Path) -> Path | None:
   bus, dev = read_int(d / "busnum"), read_int(d / "devnum")
   return Path(f"/dev/bus/usb/{bus:03d}/{dev:03d}") if bus and dev else None
-
-
-def _write_crash_file(kind: str, tag: str, text: str, note: str = "") -> Path:
-  CRASH_DIR.mkdir(parents=True, exist_ok=True)
-  ts = datetime.datetime.now().strftime("%Y-%m-%d--%H-%M-%S")
-  path = CRASH_DIR / f"{kind}-{ts}{tag}.log"
-  path.write_text(text + "\n")
-  cloudlog.warning(f"save_{kind}_snapshot: {path}{note}")
-  return path
-
-
-def save_dmesg_snapshot(tag: str = "") -> Path | None:
-  """カーネルログを crash ログの隣に残す (GS450h 追加)。呼ぶのは hardwared の stall watchdog。
-
-  ⚠ journald は永続化されていないので再起動で dmesg は消える。
-  ⚠ 例外は投げない。保存できなくても呼び出し元を止めない。
-  """
-  try:
-    out = subprocess.run(["dmesg", "-T"], capture_output=True, text=True, timeout=10).stdout
-    # c4 の dmesg は wlan のビーコン処理ログでほぼ埋まり USB / GPU の行が押し出されるので落とす。
-    return _write_crash_file("dmesg", tag, "\n".join(ln for ln in out.splitlines() if "wlan:" not in ln)[-200000:])
-  except Exception:
-    cloudlog.exception("save_dmesg_snapshot failed")
-    return None
 
 
 def reset_chestnut(settle: float = 1.0) -> bool:
