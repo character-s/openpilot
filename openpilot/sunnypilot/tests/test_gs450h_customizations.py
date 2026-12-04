@@ -425,9 +425,16 @@ def test_more_aggressive_personality_survives():
   # 画面で段を読めるのはこのバーだけ
   assert 'bars = 0 if personality == MORE_AGGRESSIVE else personality + 1' in _read('openpilot/selfdrive/ui/mici/onroad/long_indicator.py'), \
     '車間バーが moreAggressive を一番離す段として描く (上流の式のまま)'
-  # 10-10: more aggressive だけ巡航の加速上限 1.25 倍。10-19 追従で一度外したが、PLN-9 で旧版テーブルごと戻した
-  assert _literal(LONG_PLANNER_PY, 'MORE_AGGRESSIVE_ACCEL_SCALE') == 1.25
-  assert 'personality == log.LongitudinalPersonality.moreAggressive' in _read(LONG_PLANNER_PY)
+  # 10-10: more aggressive だけ巡航の加速上限を上乗せ (全速度 1.25 倍)。10-19 追従で一度外したが、PLN-9 で旧版テーブルごと戻した
+  # 12-04 user 判断「高速なほど今の上限に近づけるが少し下げ、低速は stock に近づける」: 停止は表のまま、108km/h 以上で 1.2 倍
+  bp = _literal(LONG_PLANNER_PY, 'MORE_AGGRESSIVE_ACCEL_SCALE_BP')
+  scale = _literal(LONG_PLANNER_PY, 'MORE_AGGRESSIVE_ACCEL_SCALE_V')
+  assert bp == [0., 30.] and scale == [1.0, 1.2], 'more aggressive の上乗せが変わった (値は user 判断。変えるなら確認)'
+  assert scale[0] == 1.0 and scale == sorted(scale) and scale[-1] < 1.25, '低速は表のまま・高速ほど上乗せ・旧 1.25 倍より下、が崩れた'
+  planner = _read(LONG_PLANNER_PY)
+  assert re.search(r'if personality == log\.LongitudinalPersonality\.moreAggressive:\s*\n\s*scale = float\(np\.interp\(v_ego, ' +
+                   r'MORE_AGGRESSIVE_ACCEL_SCALE_BP, MORE_AGGRESSIVE_ACCEL_SCALE_V\)\)\s*\n\s*max_accel = min\(max_accel \* scale, ACCEL_MAX\)',
+                   planner), 'more aggressive の上乗せが速度連動で掛かっていない'
 
 
 def test_every_personality_switch_handles_more_aggressive():

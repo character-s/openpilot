@@ -64,7 +64,12 @@ E2E_ACCEL_PATH_RC = 0.15     # 経路 min の平滑 (modeld の LONG_SMOOTH_SECO
 # ⚠ モデルを替えたら見直す (user 10-19「モデル変わったらまた考える」)。
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]   # 旧版 (追従前) の巡航加速上限
 A_CRUISE_MAX_BP = [0., 10.0, 25., 40.]
-MORE_AGGRESSIVE_ACCEL_SCALE = 1.25         # more aggressive だけ 1.25 倍 (10-10、ACCEL_MAX で頭打ち)
+# more aggressive だけの上乗せ (10-10 は全速度で 1.25 倍、ACCEL_MAX で頭打ち)。
+# 12-04 user 判断「高速なほど今の上限に近づけるが少し下げ、低速は stock に近づける」: 停止では上の表のまま (1.0 倍)、108km/h 以上は
+# 1.2 倍、間は直線。旧 1.25 倍との比 = 0km/h -20% (2.0 -> 1.6) / 36km/h -15% (1.5 -> 1.28) / 72km/h -9% (1.17 -> 1.06) /
+# 108km/h 以上 -4% (0.92 -> 0.88)。⚠ 表そのもの (ほかの personality) は変えていない
+MORE_AGGRESSIVE_ACCEL_SCALE_BP = [0., 30.]
+MORE_AGGRESSIVE_ACCEL_SCALE_V = [1.0, 1.2]
 _A_TOTAL_MAX_V = [1.7, 3.2]                # カーブ中は横加速度と合わせた総加速度で抑える (旧版)
 _A_TOTAL_MAX_BP = [20., 40.]
 E2E_LOW_V = 5.0              # [m/s] 18km/h 未満は、計画が加速を描いていない限り e2e を候補に残す (停止・発進は e2e の止まれ
@@ -115,7 +120,8 @@ V_DESIRED_RC_DECEL_BP = [5.0, 8.0]    # [m/s] この区間で V_DESIRED_RC_DECEL
 def get_max_accel(v_ego, personality=log.LongitudinalPersonality.standard):
   max_accel = float(np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS))
   if personality == log.LongitudinalPersonality.moreAggressive:
-    max_accel = min(max_accel * MORE_AGGRESSIVE_ACCEL_SCALE, ACCEL_MAX)
+    scale = float(np.interp(v_ego, MORE_AGGRESSIVE_ACCEL_SCALE_BP, MORE_AGGRESSIVE_ACCEL_SCALE_V))
+    max_accel = min(max_accel * scale, ACCEL_MAX)
   return max_accel
 
 
