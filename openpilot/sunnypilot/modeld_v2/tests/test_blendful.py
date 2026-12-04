@@ -8,7 +8,7 @@ import numpy as np
 
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.sunnypilot.modeld_v2.blendful import Blendful
+from openpilot.sunnypilot.modeld_v2.blendful import Blendful, MIN_SPEED
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants
 
 X = np.array(ModelConstants.X_IDXS)
@@ -181,7 +181,26 @@ class TestBlendful(OpenpilotTestCase):
   def test_fades_below_min_speed(self):
     drive(self.bf, 5.0, v=10.0, center=0.5)
     start = self.bf.curvature
-    out = np.array([self.bf.update(frame(center=0.5), 4.0, True, 0.0) for _ in range(100)])
+    out = np.array([self.bf.update(frame(center=0.5), MIN_SPEED - 0.5, True, 0.0) for _ in range(100)])  # GS450h: 下限は定数から
     assert self.bf.trust == 0.0
     assert abs(out[0]) < abs(start)
     assert abs(out[-1]) < 1e-6
+
+  def test_centers_at_crawl_speed(self):
+    # GS450h: 下限を 18 km/h から下げた。徐行 (11 km/h) でも真ん中へ寄せる
+    v = 3.0
+    assert MIN_SPEED < v < 5.0
+    push = drive(self.bf, 8.0, v=v, center=0.3)
+    assert self.bf.trust > 0.9
+    assert push[-1] > 0  # + y side, where the lane center is
+    assert np.all(np.diff(push) <= BUILD * DT_MDL + 1e-9)
+
+  def test_lets_go_before_a_stop(self):
+    # GS450h: 止まるまでに補正を抜く (止まったままハンドルを切り続けない)。-1 m/s^2 で 11 km/h から停止
+    drive(self.bf, 8.0, v=3.0, center=0.3)
+    start = self.bf.curvature
+    vs = np.clip(3.0 - 1.0 * np.arange(0.0, 4.0, DT_MDL), 0.0, None)
+    out = np.array([self.bf.update(frame(center=0.3), float(v), True, 0.0) for v in vs])
+    assert abs(start) > 1e-4
+    assert abs(out[vs <= 0.0][0]) < 0.1 * abs(start)
+    assert abs(out[-1]) < 0.01 * abs(start)

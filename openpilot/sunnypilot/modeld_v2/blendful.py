@@ -30,7 +30,16 @@ HEADING_SLOPE_CLIP = 0.02  # rad: 0.02 で 105km/h 0.35 m/s^2
 DK_SLOW_TAU = 2.0  # s
 LOOKAHEAD_TIME = 1.5  # s
 MIN_LOOKAHEAD = 10.0  # m
-MIN_SPEED = 5.0  # m/s
+# GS450h (12-04 user 判断「中心寄せの下限を下げる」): 上流は 5.0 m/s (18 km/h)。渋滞・徐行でも車線の真ん中へ寄せるように下げる。
+# 実走 12 route (横制御 142 分、うち 18 km/h 未満 22 分) の白線データにこのファイルを当てて下限だけ変えた結果
+# (openpilot repo の archive/probes/_blendful_lowspeed.py。18 km/h 以上は実機の記録と補正の相関 0.93):
+#   2.0 m/s = 新しく効く時間 849 秒。5-11 km/h の補正はハンドル角で p90 3.4 deg・動く速さ p90 2.7 deg/s、11-18 km/h は 4.4 deg・3.2 deg/s
+#             (今も動いている 18-29 km/h の実機は 3.8 deg・3.7 deg/s) = 同じ桁。止まりかけ (1.5 m/s 未満) に残る補正は最大 2.5 deg
+#   1.5 m/s = 止まりかけに最大 10 deg 残る (据え切りに近い) ので、2.0 より下げないこと
+#   3.0 m/s = 止まりかけ最大 0.7 deg、新しく効く時間は 604 秒
+# ⚠ 開ループの評価 (18 km/h 未満は実車が Blendful なしで走った)。寄せた後の位置と、低速での落ち着きは実走で見る
+# ⚠ 24 km/h 未満は lookahead が 10m 固定なので、同じ片寄りでも高速よりハンドルを大きく動かす (0.3m で約 12 deg、100 km/h なら約 1 deg)
+MIN_SPEED = 2.0  # m/s
 LINE_STD = (0.2, 0.6)
 POINT_STD = 0.1
 YIELD = (0.2, 0.45)
