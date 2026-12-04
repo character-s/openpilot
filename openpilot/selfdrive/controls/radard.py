@@ -27,6 +27,10 @@ SPEED, ACCEL = 0, 1     # Kalman filter states enum
 # stationary qualification parameters
 V_EGO_STATIONARY = 4.   # no stationary object flag below this speed
 LOW_SPEED_OVERRIDE_SPEED_GAP = 1.0  # [m/s] GS 450h: low speed track this much slower than the model lead is not the lead
+# GS 450h (2026-12-04): a radar point standing still is not the lead while the model sees the lead moving (match_vision_to_track)
+STATIONARY_TRACK_SPEED = 1.0  # [m/s] a radar point slower than this is standing still
+MOVING_LEAD_SPEED = 4.0       # [m/s] a model lead faster than this ...
+MOVING_LEAD_RATIO = 0.6       # ... and faster than this fraction of our own speed is moving along with us
 
 RADAR_TO_CAMERA = 1.52  # RADAR is ~ 1.5m ahead from center of mesh frame
 
@@ -132,7 +136,21 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
   # stationary radar points can be false positives
   dist_sane = abs(track.dRel - offset_vision_dist) < max([(offset_vision_dist)*.25, 5.0])
   vel_sane = (abs(track.vRel + v_ego - lead.v[0]) < 10) or (v_ego + track.vRel > 3)
-  if dist_sane and vel_sane:
+  # GS 450h (2026-12-04): in curves and turns the lead's own radar point drops out while the model still sees the lead.
+  # The best remaining point is then a stationary one (guard rail, sign, parked car). vel_sane lets it through whenever the
+  # lead is slower than 36 km/h, and the MPC brakes at up to -3.0 for the 0.05-0.7 s it lasts (route 186: seg 11 34.7s,
+  # seg 18 0.1s, seg 20 20.0s). A point standing still is not a lead the model sees moving along with us (faster than
+  # 4 m/s and than 0.6x our own speed); the lead then falls back to vision.
+  # Replay of 608 min with the recorded radar points (openpilot repo archive/probes/_radard_match_replay.py, vel4+rel0.6):
+  # 178 of 519 brief stationary matches gone, the three above in every frame (the model had the lead at 0.84-1.25x our speed).
+  # Real stopped cars straight ahead: within 30 m the model had them at 2.4 m/s or less 99% of the time, beyond 30 m never
+  # above 0.46x our speed, so none is dropped. The 3.2 s it drops from matches longer than 1.5 s are two more phantoms of
+  # the same kind (a lead pulling away at 6 m/s, the point 2-4 m to the side).
+  # Without the ratio, stopped cars 50+ m ahead are dropped for 1 s in total. At 5 m/s the seg 11 match survives
+  # (model lead 4.6-4.9 m/s); at 3 m/s a stopped car 13 m ahead is dropped for 0.2 s.
+  moving_lead = lead.v[0] > max(MOVING_LEAD_SPEED, MOVING_LEAD_RATIO * v_ego)
+  stationary_vs_moving_lead = (v_ego + track.vRel) < STATIONARY_TRACK_SPEED and moving_lead
+  if dist_sane and vel_sane and not stationary_vs_moving_lead:
     return track
   else:
     return None

@@ -345,6 +345,71 @@ def test_low_speed_override_skips_track_slower_than_lead():
     'slower_than_lead が差し替えの判定に使われていない'
 
 
+def _load_radard_match():
+  """radard を import せず (PC では cereal が無い) match_vision_to_track と、それが読む定数だけを取り出して実行する。"""
+  import math
+  import types
+  tree = ast.parse(_read(RADARD_PY))
+  want = {'RADAR_TO_CAMERA', 'STATIONARY_TRACK_SPEED', 'MOVING_LEAD_SPEED', 'MOVING_LEAD_RATIO', 'laplacian_pdf', 'match_vision_to_track'}
+  nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want) or
+           (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in want for t in n.targets))]
+  assert len(nodes) == len(want), 'match_vision_to_track / laplacian_pdf / 定数がモジュール直下に無い'
+  ns = {'math': math, 'capnp': types.SimpleNamespace(_DynamicStructReader=object), 'Track': object}
+  exec(compile(ast.Module(body=nodes, type_ignores=[]), RADARD_PY, 'exec'), ns)
+  return ns
+
+
+def test_match_skips_stationary_track_for_moving_lead():
+  """12-04: カーブ・右左折の途中で、止まっている物が一瞬だけ前車として選ばれ、指令が -3.0 まで落ちた (186 seg 11 / 18 / 20)。
+
+  前車が横へずれて前車の radar 点が消えると、モデルはまだ前車を見ているので、残った止まっている点のどれかが当たる。
+  上流の vel_sane は「速度差 10 m/s 未満」なので、前車が 36km/h 未満だと止まっている点も通る。
+  ⇒ 止まっている点 (1 m/s 未満) は、モデルが前車を「自車と一緒に流れている」(4 m/s 超、かつ自車の 0.6 倍超) と見ている間は当てない。
+    当てなければモデルだけの lead に落ちる。
+  ⚠ 境目の根拠は 608 分の再生 (openpilot repo の archive/probes/_radard_match_replay.py、候補 vel4+rel0.6)。変えるなら数え直すこと:
+    - 速度 4 m/s: 上げると 186 seg 11 が残る (モデルの前車 4.6-4.9 m/s)、3 m/s に下げると 13m 先の本物の止まった車を 0.2 秒落とす。
+      30m 以内・正面の本物の止まった車を、モデルは 99% の時間 2.4 m/s 以下と見ていた
+    - 比 0.6: 3 場面の比は 0.84-1.25、30m より先の本物の止まった車は最大 0.46。比が無いと 50m 以上先の止まった車を計 1 秒落とす
+  ⚠ 確率の比べ方 (積が 0 に潰れると先頭の点が選ばれる) は上流のまま。対数で比べる案は得が小さく、動いている点を落とす側だった。
+  """
+  import types
+  assert _literal(RADARD_PY, 'STATIONARY_TRACK_SPEED') == 1.0
+  assert _literal(RADARD_PY, 'MOVING_LEAD_SPEED') == 4.0
+  assert _literal(RADARD_PY, 'MOVING_LEAD_RATIO') == 0.6
+  assert re.search(r'if dist_sane and vel_sane and not stationary_vs_moving_lead:', _read(RADARD_PY)), \
+    'stationary_vs_moving_lead が照合の判定に使われていない'
+
+  match = _load_radard_match()['match_vision_to_track']
+  cam = _literal(RADARD_PY, 'RADAR_TO_CAMERA')
+
+  def point(d, y, v_abs, v_ego):
+    return types.SimpleNamespace(dRel=d, yRel=y, vRel=v_abs - v_ego)
+
+  def lead(d, y_radar, v, y_std=1.0):   # モデルの y は左が正 (radar の yRel と逆向き)。x / v の std は実機どおり上限張り付き
+    return types.SimpleNamespace(x=[d + cam], y=[-y_radar], v=[v], xStd=[59874.14], yStd=[y_std], vStd=[59874.14])
+
+  v_ego = 5.6   # 20 km/h
+  ghost = point(14.4, -3.3, 0.0, v_ego)
+  # 186 seg 11 34.75s: 前車 (10.7m 先・横 -4.0・19 km/h) の点が消え、横位置の近い止まった点だけが残った
+  assert match(v_ego, lead(10.7, -4.0, 5.28, y_std=48.0), {6662: ghost}) is None
+  # 186 seg 18 0.1s: 横位置の std が 0 で確率が全部 0 に潰れ、先頭の点 (正面の止まった物) が選ばれていた
+  first = point(15.7, -0.7, -0.3, 8.3)
+  assert match(8.3, lead(17.6, 6.1, 7.2, y_std=0.002), {11108: first, 11124: point(22.1, -1.5, -3.3, 8.3)}) is None
+  # モデルの前車も止まりかけ (4 m/s 以下) なら、止まっている点は上流どおり当てる
+  assert match(v_ego, lead(10.7, -4.0, 3.9, y_std=48.0), {6662: ghost}) is ghost
+  wall = point(30.0, 0.0, 0.0, v_ego)
+  assert match(v_ego, lead(30.0, 0.0, 0.2), {1: wall}) is wall
+  # 175 seg 2 31.6s: 51m 先の止まった車。モデルは 17.8 km/h と見ているが、自車 (46 km/h) の 0.39 倍 = 流れてはいない → 当てる
+  far = point(51.5, -0.4, 0.0, 12.75)
+  assert match(12.75, lead(57.1, -0.4, 4.94), {1: far}) is far
+  # 比だけ超えても 4 m/s 以下なら当てる (16e seg 14: 13m 先の止まった車、モデル 3.4 m/s。自車が遅ければ比は超える)
+  near = point(13.5, 0.0, 0.0, 4.5)
+  assert match(4.5, lead(13.1, 0.0, 3.44), {1: near}) is near
+  # 動いている点は上流どおり (前車の点がある間は前車が選ばれる)
+  car = point(9.8, -4.2, 5.5, v_ego)
+  assert match(v_ego, lead(10.7, -4.0, 5.28, y_std=48.0), {6662: ghost, 6658: car}) is car
+
+
 def test_pln1_5_stop_threshold_survives():
   """PLN-1_5: chestnut 移行で CP.vEgoStopping が読まれなくなったので should_stop に直書きした値。
 
