@@ -1301,13 +1301,14 @@ def test_blendful_heading_damping_survives():
 
 def test_blendful_min_speed_survives():
   """12-04: Blendful の中心寄せの下限を上流の 5.0 m/s (18km/h) から 2.0 m/s (7km/h) に下げた
-  (user「blendful の動作速度を広げたい」→「中心寄せの下限を下げる」)。渋滞・徐行でも車線の真ん中へ寄せる。
+  (user「渋滞で偏りが治らないから下げたかった」)。渋滞・徐行でも車線の真ん中へ寄せる。
 
-  根拠は blendful.py のコメント (実走 12 route の白線データに blendful.py を当てた再計算)。
-  ⚠ blendful.py は sunnypilot 本家のファイル。追従で本家版に戻ると黙って 18km/h に戻る。
-  ⚠ 2.0 より下げない: 1.5 m/s では止まりかけに最大 10 deg のハンドル補正が残った (2.0 なら最大 2.5 deg)。
+  根拠は blendful.py のコメント (実走の白線データに blendful.py を当てた再計算)。
+  ⚠ blendful.py は sunnypilot 本家のファイル。追従で本家版に戻ると黙って 18km/h に戻り、渋滞で寄せなくなる。
+  ⚠ 値は実走で決める途中 (下げるほど渋滞で効くが、極低速でハンドルを大きく動かす時間が増える)。
   """
-  assert _literal(BLENDFUL_PY, 'MIN_SPEED') == 2.0, '中心寄せの下限が変わった (値は user 判断。2.0 より下げると止まりかけに補正が残る)'
+  assert _literal(BLENDFUL_PY, 'MIN_SPEED') == 2.0, \
+    '中心寄せの下限が変わった (値は user 判断。上げると渋滞で効かず、下げると極低速でハンドルが大きく動く。blendful.py のコメント)'
   src = _read(BLENDFUL_PY)
   assert 'fading = not active or v_ego < MIN_SPEED' in src, '下限未満で補正を抜く条件が変わった'
   # 上流のテストが下限を数字で持つと、下限を動かしたときに黙って意味が変わる (4.0 m/s は今は「効いている」速度)
