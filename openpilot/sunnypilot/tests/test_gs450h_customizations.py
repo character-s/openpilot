@@ -471,13 +471,33 @@ def test_pln9_e2e_only_caps_when_decelerating():
   assert 'smooth_value(' not in src, '巡航候補に上流の 1 秒フィルタが入った = 加速の立ち上がりが遅くなる。入れるなら user に確認'
   assert re.search(r'get_cruise_accel\(v_cruise, v_ego, a_cruise_prev, prev_output_a_target, self\.dt,\s*\n\s*personality,', src), \
     '巡航候補の呼び出しが GS の形でない (今の指令からの立ち上げ / personality / カーブ制限のどれかが落ちた)'
-  assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature)' in src, '巡航候補の目標が旧版テーブルを通っていない'
+  assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset)' in src, \
+    '巡航候補の目標が旧版テーブルを通っていない / カーブ減速 (PLN-16) が目標に渡っていない'
   # 12-04 追従: 上流 #39307 のカーブ減速 (curve_offset) を e2e に足すと GS の門と噛み合わない。新旧の planner を同じ入力で回すと、
   # lead なしで -0.3 から -2.0 へ 1 フレームで落ち (足した値が E2E_ACCEL_PATH_GATE を割って PLN-11c の床が外れる)、lead ありでは
-  # 普段候補に無い e2e が min を取って指令が 1.0 前後落ちた。⇒ GS では使わない (カーブは SCC Vision と巡航候補の総加速度制限)
+  # 普段候補に無い e2e が min を取って指令が 1.0 前後落ちた。⇒ e2e には足さない
   assert "output_a_target_e2e = sm['modelV2'].action.desiredAcceleration\n" in src, \
-    'e2e 候補にモデルの値以外が足されている (上流のカーブ減速を戻すなら、門の後ろで足す形に設計し直すこと)'
-  assert 'self.curve_speed.update(' not in src, '上流のカーブ減速が planner で動いている = PLN-9 / PLN-11c の門と噛み合わない'
+    'e2e 候補にモデルの値以外が足されている (上流のカーブ減速は巡航候補に乗せる。e2e に足すと門と噛み合わない)'
+  # PLN-16 (12-04 user 判断「SCC Vision でなく上流のカーブ減速を使う・深さは今と同じ -0.3」): 巡航候補の目標に乗せ、-0.3 で止める。
+  # SCC Vision が ON の間は上流の SP 層が 0 を返す実装に差し替える (= SCC Vision の設定で切り替わる)
+  assert "curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)" in src, \
+    '上流のカーブ減速を呼んでいない (SCC Vision を切るとカーブで何も減速しなくなる)'
+  assert 'return min(target, max(target + curve_offset, A_CRUISE_MIN))' in src, \
+    'カーブ減速が巡航候補の目標に乗っていない / 深さの床が変わった (-0.3 は user 判断。変えるなら確認)'
+  assert re.search(r"personality, sm\['controlsState'\]\.curvature, curve_offset\)\n", src), '巡航候補の計算にカーブ減速を渡していない'
+  # ⚠ ジャーク制限の後 (min の候補) で足すと、PLN-9 の立ち上げ直しと噛み合って指令が鋸歯になる (ハーネスで確認: 追従 +0.2 で 0.45 の段差)
+  assert '(self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)' in src, \
+    '巡航候補が self.a_cruise でない (カーブ減速を min の所で足すと指令が鋸歯になる。目標 get_cruise_target に乗せること)'
+  # 止まれの判定はカーブ減速を入れない目標で (PLN-11a)
+  assert "cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality, sm['controlsState'].curvature))" in src, \
+    '止まれの判定にカーブ減速が入った (PLN-11a の判定はカーブ減速なしの目標で)'
+  assert 'self.accel_boost.update(sm, output_a_target_e2e, 0.0)' in src, \
+    'ブーストにカーブ減速を渡している = 発進直後の右左折で e2e 候補のブースト分が 1 フレームで抜ける'
+  assert 'self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)' in \
+    _read('openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py'), \
+    'SCC Vision が ON のとき上流のカーブ減速を止める切り替えが上流の SP 層から消えた = 両方が同時に減速する'
+  assert "'vehicleParameters'" in _read('openpilot/selfdrive/controls/plannerd.py'), \
+    'plannerd が vehicleParameters を購読していない = roll を読めず plannerd が落ちる'
   # 12-04 追従: 上流の加速ブーストは、モデルが止まれ (action.shouldStop) と言っている間は乗せない (旧 sunnypilot ブーストと同じ
   # 条件)。PLN-10 がモデルの止まれを外して出るときは、これで PLAN_GO_ACCEL の 0.5 のままになる (乗せると 0.9)。
   # 非有限は捨てて作り直す: 上流のフィルタは NaN を 1 枚食うと e2e 候補が min から外れたまま、+inf だとブースト最大のまま固着する。
