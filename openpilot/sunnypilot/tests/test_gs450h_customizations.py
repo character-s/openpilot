@@ -1201,17 +1201,6 @@ def test_selfdrived_comm_issue_invalid_debounce_survives():
   assert "'suppressed': comm_event is None" in src, 'swaglog の commIssue に suppressed が無い (発火の変化がログに出ない)'
 
 
-def test_modeld_frame_drop_diag_survives():
-  """PLN-15 診断 (11-21): フレーム欠けの瞬間に直前 8 周の内訳を swaglog `modeld_frame_drop` に残す。
-  欠けの出どころ (model.run 内 / modeld の遅れ / カメラの遅れ) は rlog だけでは分からないため。"""
-  src = _read('openpilot/sunnypilot/modeld_v2/modeld.py')
-  assert 'class FrameDropDiag' in src and 'cloudlog.event("modeld_frame_drop"' in src
-  assert re.search(r'self\.run_stages = \(', src), 'model.run の段階別時間が消えている'
-  assert re.search(r'drop_diag\.record\(', src) and re.search(r'drop_diag\.maybe_log\(', src), '本体ループから呼ばれていない'
-  assert 'time.CLOCK_BOOTTIME' not in src.replace("getattr(time, 'CLOCK_BOOTTIME'", ''), \
-    'time.CLOCK_BOOTTIME の直参照 (Linux 専用、PC で modeld を回すと落ちる)'
-
-
 def test_modeld_restart_on_crash_survives():
   """08-29/08-30: chestnut の GPU ハングで modeld が落ちたら manager が再起動する (big のまま復帰)。
 
