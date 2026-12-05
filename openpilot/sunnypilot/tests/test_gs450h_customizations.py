@@ -61,6 +61,7 @@ CAR_EVENTS_PY = 'openpilot/selfdrive/car/car_events.py'
 LONG_PLANNER_PY = 'openpilot/selfdrive/controls/lib/longitudinal_planner.py'
 RADARD_PY = 'openpilot/selfdrive/controls/radard.py'
 SELFDRIVED_PY = 'openpilot/selfdrive/selfdrived/selfdrived.py'
+ALERT_DEBOUNCE_PY = 'openpilot/selfdrive/selfdrived/alert_debounce.py'  # 12-06: 警告の窓の定数と comm_issue_event を selfdrived.py から出した
 MODELD_HELPERS_PY = 'openpilot/selfdrive/modeld/helpers.py'
 CHESTNUT_RECOVER_PY = 'openpilot/sunnypilot/modeld_v2/chestnut_recover.py'
 BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
@@ -920,7 +921,7 @@ GS_TOUCHED_FILES = [
   PANDAD_CC, SPI_CC,
   # 09-03 追加
   # 12-06: selfdrive/modeld/helpers.py は外した。eGPU の復帰 (reset_chestnut ほか) を chestnut_recover.py へ出し、上流と同一に戻した
-  CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, CHESTNUT_RECOVER_PY,
+  CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, CHESTNUT_RECOVER_PY, ALERT_DEBOUNCE_PY,
   PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
@@ -1093,7 +1094,7 @@ def test_selfdrived_big_model_warmup_gate_survives():
   ③Ready 音は窓が閉じてから。
   """
   src = _read(SELFDRIVED_PY)
-  assert _literal(SELFDRIVED_PY, 'BIG_MODEL_WARMUP') == 5.0
+  assert _literal(ALERT_DEBOUNCE_PY, 'BIG_MODEL_WARMUP') == 5.0
   assert 'warmup_sec = 5.' not in src, 'upstream のローカル定数に戻っている = GS の窓が消えた'
   assert re.search(r'big_model_settling\s*=\s*warming_up\s+and\s+not\s+self\.enabled', src), \
     '安全チェック免除が engage 中にも効いてしまう (not self.enabled が落ちた) か、NO_ENTRY の窓と別式になっている'
@@ -1132,7 +1133,7 @@ def test_selfdrived_localization_debounce_survives():
   """
   src = _read(SELFDRIVED_PY)
   # ⚠ 定義が `int(0.6 / DT_CTRL)` = 式なので `_literal` は使えない (ast.literal_eval が落ちる)。式の形で見る。
-  assert re.search(r'LOCALIZATION_DEBOUNCE_FRAMES\s*=\s*int\(0\.6 / DT_CTRL\)', src), \
+  assert re.search(r'LOCALIZATION_DEBOUNCE_FRAMES\s*=\s*int\(0\.6 / DT_CTRL\)', _read(ALERT_DEBOUNCE_PY)), \
     'デバウンス窓が 0.6 秒でなくなっている (実測の最長 0.47s = extrinsicsCalibration 巻き込み分を割れなくなる)'
 
   for name, ev in (('posenet_invalid_frames', 'posenetInvalid'),
@@ -1153,16 +1154,16 @@ def test_selfdrived_localization_debounce_survives():
 
 
 def _load_comm_issue_event():
-  """selfdrived を import せず (PC では cereal が無い) comm_issue_event と定数だけを取り出して実行する。"""
+  """alert_debounce を import せず (PC では cereal が無い) comm_issue_event と定数だけを取り出して実行する。"""
   import ast
   import types
-  tree = ast.parse(_read(SELFDRIVED_PY))
+  tree = ast.parse(_read(ALERT_DEBOUNCE_PY))
   want = {'COMM_INVALID_DEBOUNCE_SERVICES', 'COMM_INVALID_DEBOUNCE_FRAMES', 'comm_issue_event'}
   nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want) or
            (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in want for t in n.targets))]
   assert len(nodes) == 3, 'comm_issue_event / COMM_INVALID_DEBOUNCE_* がモジュール直下に無い'
   ns = {'EventName': types.SimpleNamespace(commIssue='commIssue', commIssueAvgFreq='commIssueAvgFreq'), 'DT_CTRL': 0.01}
-  exec(compile(ast.Module(body=nodes, type_ignores=[]), SELFDRIVED_PY, 'exec'), ns)
+  exec(compile(ast.Module(body=nodes, type_ignores=[]), ALERT_DEBOUNCE_PY, 'exec'), ns)
   return ns
 
 
@@ -1202,6 +1203,8 @@ def test_selfdrived_comm_issue_invalid_debounce_survives():
   assert f(True, True, {'lateralDelay'}, frames)[0] == 'commIssue'
 
   src = _read(SELFDRIVED_PY)
+  assert 'from openpilot.selfdrive.selfdrived.alert_debounce import BIG_MODEL_WARMUP, LOCALIZATION_DEBOUNCE_FRAMES, comm_issue_event' in src, \
+    'selfdrived.py が窓の定数と判定を alert_debounce から取っていない'
   assert re.search(r'comm_event, self\.comm_invalid_frames = comm_issue_event\(', src), '本体から comm_issue_event を呼んでいない'
   assert re.search(r'if comm_ok or big_model_settling:\s*\n\s*self\.comm_invalid_frames = 0', src), \
     'カウンタのリセット条件が変わった (他の disable イベント中に 0 に戻すと窓の分だけ穴が開く)'
