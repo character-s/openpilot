@@ -956,7 +956,7 @@ GS_TOUCHED_FILES = [
   MICI_MODELS_PY, MICI_TOGGLES_PY,
   'openpilot/selfdrive/controls/controlsd.py',
   'openpilot/selfdrive/controls/lib/latcontrol_torque.py',
-  'openpilot/sunnypilot/selfdrive/controls/lib/latcontrol_torque_ext.py',
+  # 12-04: latcontrol_torque_ext.py は外した。上流 #2125 が NNL-8 と同じ「base の PID を渡さない」を入れたので、上流と同一になった
   PANDAD_CC, SPI_CC,
   # 09-03 追加
   CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, MODELD_HELPERS_PY,

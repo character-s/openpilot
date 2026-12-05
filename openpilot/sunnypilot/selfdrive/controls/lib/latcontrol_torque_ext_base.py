@@ -72,9 +72,11 @@ class LatControlTorqueExtBase:
     self.torque_params = lac_torque.torque_params
 
     self._ff = 0.0
-    # NNL-8: NNLC 専用の PID (base の lat accel 空間 PID は共有しない、理由は latcontrol_torque_ext.py)。
-    # rate は base (dt=DT_CTRL) と同じ 100Hz。
-    self._pid = PIDController([KP_TQ_SPEEDS, KP_TQ_INTERP], KI, rate=100)
+    # NNL-8: NNLC 専用の PID (base の lat accel 空間 PID は共有しない。共有すると上の表の理由で低速の補正が二重になり、
+    # 1 frame で二重に update され、windup の判定も別の単位になる)。
+    # 専用にすること自体は上流 #2125 (2026-12-03) が同じ形で入れたので、上下限と rate は上流のまま。
+    # GS に残る差は KP を速度別の表にしている点だけ (上流は KP = 1.0)。
+    self._pid = PIDController([KP_TQ_SPEEDS, KP_TQ_INTERP], KI, pos_limit=lac_torque.steer_max, neg_limit=-lac_torque.steer_max, rate=1 / lac_torque.dt)
     self._pid_log = log.ControlsState.LateralTorqueState.new_message()
     self._setpoint = 0.0
     self._measurement = 0.0

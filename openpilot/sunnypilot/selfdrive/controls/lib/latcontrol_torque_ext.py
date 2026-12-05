@@ -18,8 +18,6 @@ class LatControlTorqueExt(NeuralNetworkLateralControl, LatControlTorqueExtOverri
              desired_lateral_accel, actual_lateral_accel, lateral_accel_deadzone, gravity_adjusted_lateral_accel,
              desired_curvature, actual_curvature, steer_limited_by_safety, output_torque):
     self._ff = ff
-    # NNL-8: `pid` は使わない - base の PID を共有すると低速ブースト KP_INTERP が torque 空間 error に掛かり、
-    # 1 frame で二重 update され、windup guard が別単位で判定される。専用 PID は ext_base.__init__ で生成。
     self._pid_log = pid_log
     self._setpoint = setpoint
     self._measurement = measurement
