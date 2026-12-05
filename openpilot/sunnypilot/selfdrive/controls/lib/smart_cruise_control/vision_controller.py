@@ -27,62 +27,14 @@ _TURNING_LAT_ACC_TH = 1.6  # Lat Acc threshold to trigger turning state.
 _LEAVING_LAT_ACC_TH = 1.3  # Lat Acc threshold to trigger leaving turn state.
 _FINISH_LAT_ACC_TH = 1.1  # Lat Acc threshold to trigger the end of the turn cycle.
 
-# Maximum lateral acceleration we are willing to carry through the turn, i.e. how fast
-# v_target = sqrt(a_lat / curvature) lets us take it.
-# GS450h PLN-1_1: a flat 2.0 nagged constantly (median 9 km/h below the speed the driver took the same
-# corner at) and a flat 3.0 gave up the corners that matter, so the limit depends on how sharp the turn
-# ahead looks. The top end is 2.6 rather than the comfort-book 2.0 on purpose: the corners that land there
-# are long chains of bends where the driver has already braced for the lateral load, and a flat comfort
-# limit there is what made the feature feel like it was fighting the driver.
-# Tuned by replaying logged routes with archive/probes/_scc_replay.py.
-_A_LAT_REG_MAX_BP = [1.8, 2.4, 3.2]  # predicted lat acc ahead
-_A_LAT_REG_MAX_V = [3.2, 3.2, 2.6]  # lat acc allowed through the turn
+_A_LAT_REG_MAX = 2.  # Maximum lateral acceleration
 
 _NO_OVERSHOOT_TIME_HORIZON = 4.  # s. Time to use for velocity desired based on a_target when not overshooting.
 
 # Lookup table for the minimum smooth deceleration during the ENTERING state
 # depending on the actual maximum absolute lateral acceleration predicted on the turn ahead.
-# GS450h PLN-1_1: stock [-0.2, -1.] x [1.3, 3.] only asked for -0.2..-0.45 in the 1.3-2.0 band that
-# right-angle junctions produce, so the car coasted into the turn and the driver had to brake. Together
-# with the curvature-dependent limit above, such junctions still end up slacker than stock - a deliberate
-# trade: 4 s out they predict only ~1.6 m/s2, indistinguishable from a gentle bend, and buying them back
-# would cost the "stop nagging me everywhere else" the same knob is there to deliver.
-# Do NOT deepen the low end past ~-1.4: v_target = max(v_target, MIN_V) + a_target * 4 s goes
-# negative, the car keeps slowing, current lat acc never reaches _TURNING_LAT_ACC_TH and ENTERING
-# latches into a runaway (replayed with archive/probes/_scc_replay.py).
-# GS450h PLN-6 (2026-09-06): PLN-1_1's reshaped table above is WITHDRAWN - the table is stock again and
-# the GS behaviour is now one clip, _ENTERING_DECEL_FLOOR_BP/_V below, applied to its output. Replaying a whole
-# 115-segment route (archive/probes/_scc_replay.py --scan) found 31 interventions, and only the 7
-# predicting >= 2.5 m/s2 ever constrained anything: each asked for 6 to 22 km/h below the speed the
-# driver had just carried through that same corner (worst: 70.3 -> 46.8 km/h, where the driver
-# cancelled). The other 24 never bit - their v_target sat above the current speed - so the deep end of
-# this table was the entire effect, and a floor is a more honest way to say that than a reshaped curve.
-# PLN-1_1's concern no longer reads the same way either: on that route (archive/probes/
-# _decel_source_mix.py) junction-band decel comes from e2e (43%) and lead following (43%), with SCC-V
-# active for only 8% of those frames - the junctions are being handled by the model now, not by us.
-# Keeping the table at stock also means an upstream retune of it survives a rebase untouched; only the
-# clip below is ours.
-_ENTERING_SMOOTH_DECEL_V = [-0.2, -1.0]  # min decel value allowed on ENTERING state (stock)
-_ENTERING_SMOOTH_DECEL_BP = [1.3, 3.0]  # absolute value of lat acc ahead (stock)
-
-# GS450h PLN-6: hard floor on the ENTERING deceleration. -0.5 m/s2 is where PCM_CRUISE.ACC_BRAKING
-# starts firing on every frame (measured over 9 segments with archive/probes/_acc_brake_threshold.py:
-# 1.000 for every band deeper than -0.5, 0.03 shallower than -0.3), and UN R13-H forbids the brake
-# lamps below 0.7 m/s2, so this keeps curve entry inside the regenerative band where nothing lights up.
-# Same number as A_CRUISE_MIN / PLN-5 in longitudinal_planner.py, on purpose.
-# NOTE: not yet confirmed by eye on the road - if the lamps do come on, drop the fast end to -0.3.
-#
-# GS450h PLN-6b: the floor is speed-dependent. A flat -0.5 clipped junction-speed corners too, where
-# the stock depth is the behaviour the driver actually wants; the phantom braking this clip exists for
-# only happens on fast bends (the ones that made the driver cancel were taken at 58 / 68 / 70 km/h).
-# Measured over 17 routes / 10,139 ENTERING frames with archive/probes/_scc_floor_scan.py: the clip
-# bit on 25-29% of the frames below 40 km/h, while the fast bends it is there for sit at 50-60 km/h
-# (18.2% of frames, and 0.15 m/s2 off the median clipped one - the deepest bite of any band).
-# The slow end is -1.0, i.e. the deepest value the stock table above can produce, so below 40 km/h the
-# clip can never bite and the stock table passes through untouched.
-# Do NOT deepen the slow end past ~-1.4 - see the ENTERING runaway note on the table above.
-_ENTERING_DECEL_FLOOR_BP = [11.11, 13.89]  # m/s (40, 50 km/h)
-_ENTERING_DECEL_FLOOR_V = [-1.0, -0.5]  # slow: stock passes through / fast: regenerative band
+_ENTERING_SMOOTH_DECEL_V = [-0.2, -1.]  # min decel value allowed on ENTERING state
+_ENTERING_SMOOTH_DECEL_BP = [1.3, 3.]  # absolute value of lat acc ahead
 
 # Lookup table for the acceleration for the TURNING state
 # depending on the current lateral acceleration of the vehicle.
@@ -145,8 +97,7 @@ class SmartCruiseControlVision:
       max_curve = self.max_pred_lat_acc / (v_ego**2)
 
       # Get the target velocity for the maximum curve
-      a_lat_reg_max = np.interp(self.max_pred_lat_acc, _A_LAT_REG_MAX_BP, _A_LAT_REG_MAX_V)
-      self.v_target = (a_lat_reg_max / max_curve) ** 0.5
+      self.v_target = (_A_LAT_REG_MAX / max_curve) ** 0.5
 
   def _update_state_machine(self) -> tuple[bool, bool]:
     # ENABLED, ENTERING, TURNING, LEAVING, OVERRIDING
@@ -219,10 +170,6 @@ class SmartCruiseControlVision:
     elif self.state == VisionState.entering:
       # when not overshooting, target a smooth deceleration in preparation for a sharp turn to come.
       a_target = np.interp(self.max_pred_lat_acc, _ENTERING_SMOOTH_DECEL_BP, _ENTERING_SMOOTH_DECEL_V)
-      # GS450h PLN-6: never brake into a fast corner harder than the regenerative band. Below the slow
-      # breakpoint the floor is deeper than this table can reach, so stock passes through (see above).
-      decel_floor = np.interp(self.v_ego, _ENTERING_DECEL_FLOOR_BP, _ENTERING_DECEL_FLOOR_V)
-      a_target = max(float(a_target), float(decel_floor))
     # TURNING
     elif self.state == VisionState.turning:
       # When turning, we provide a target acceleration that is comfortable for the lateral acceleration felt.

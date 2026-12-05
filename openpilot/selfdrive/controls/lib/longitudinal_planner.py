@@ -263,7 +263,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     #   - lead なし: 足した値が E2E_ACCEL_PATH_GATE を割ると PLN-11c の床が外れ、-0.3 から -2.0 へ 1 フレームで落ちる
     #   - lead あり: PLN-9 の門が開き、普段は候補に無い e2e (弱い加速 - 0.5) が min を取って指令が 1.0 前後落ちる
     # ⚠ SCC Vision が ON の間は LongitudinalPlannerSP._update_curve_speed が NoCurveSpeed に差し替えるので 0 のまま
-    #   (= カーブは SCC Vision (PLN-6) が受け持つ、12-04 までと同じ動き)。どちらを使うかは c4 の設定で切り替える
+    #   (= カーブは SCC Vision が受け持つ)。どちらを使うかは c4 の設定で切り替える。
+    #   12-06: SCC Vision の GS 調整 (PLN-6、進入減速の床と曲率別の横 G 上限) は外して上流と同一に戻した (c4 は 12-04 から OFF)。
+    #   ON に戻すと上流そのままの SCC Vision になる。GS 調整が要るなら 6748ed8653 の vision_controller.py から戻す
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop

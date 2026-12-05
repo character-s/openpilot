@@ -45,9 +45,7 @@ STOCK_MODELD_PY = 'openpilot/selfdrive/modeld/modeld.py'
 TINYGRAD_AMDEV_PY = 'tinygrad_repo/tinygrad/runtime/support/am/amdev.py'
 NNLC_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/nnlc/nnlc.py'
 TORQUE_EXT_BASE_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/latcontrol_torque_ext_base.py'
-SCC_VISION_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_control/vision_controller.py'
 FETCHER_PY = 'openpilot/sunnypilot/models/fetcher.py'
-SCC_MAP_PY = 'openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_control/map_controller.py'
 MICI_MODELS_PY = 'openpilot/selfdrive/ui/sunnypilot/mici/layouts/models.py'
 # 12-04 追従: 上流 #39338 が toggles.py を driving.py に改名した
 MICI_TOGGLES_PY = 'openpilot/selfdrive/ui/mici/layouts/settings/driving.py'
@@ -67,7 +65,6 @@ MODELD_HELPERS_PY = 'openpilot/selfdrive/modeld/helpers.py'
 BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
 PROCESS_PY = 'openpilot/system/manager/process.py'
 PROCESS_CONFIG_PY = 'openpilot/system/manager/process_config.py'
-OSM_MAP_DATA_PY = 'openpilot/sunnypilot/mapd/live_map_data/osm_map_data.py'
 MICI_SOFTWARE_PY = 'openpilot/selfdrive/ui/mici/layouts/settings/software.py'
 MICI_BUTTON_PY = 'openpilot/selfdrive/ui/mici/widgets/button.py'
 # ⚠ tinygrad 本体へのパッチ。上流が tinygrad を総入れ替えするたびに (09-02 に 1 回目) ここが競合する
@@ -712,43 +709,6 @@ def test_pln1_7_extra_stop_distance_survives():
   assert 'PLN-1_7' in src, 'PLN-1_7 の由来コメントが消えている'
 
 
-def test_scc_vision_curve_tuning_survives():
-  """SCC-V (PLN-1 / PLN-6): カーブ手前の減速。実走 rlog の replay で決めたテーブル。
-
-  ⚠⚠ **進入減速のテーブルは PLN-6 (09-06) で stock に戻した**。PLN-1_1 の形直しは撤回し、
-  GS の挙動は **ENTERING 出力へのクリップ 1 つ**に集約してある。
-  ⇒ **テーブルが stock 値でなくなったら、それは上流のリチューンなので歓迎 (この assert は残す)。
-    落ちてはいけないのはクリップの方**。曲率テーブル (`_A_LAT_REG_MAX`) は PLN-1_1 のまま。
-  ★ **PLN-6b (09-13) でクリップを速度依存にした** — 一律 -0.5 は交差点速度の曲がり角まで削っていた
-  (17 route / 10,139 ENTERING frame を `archive/probes/_scc_floor_scan.py` で測ると 40km/h 未満で
-  25-29% の frame をクリップ)。**低速端は stock テーブルの最深値以下 = 低速では噛まない**のが設計意図
-  なので、その関係そのものを下で assert する (数字を動かしても意図が壊れたら落ちる)。
-  根拠 = archive/probes/_scc_floor_scan.py / _scc_replay.py --scan / _acc_brake_threshold.py
-  """
-  assert _literal(SCC_VISION_PY, '_A_LAT_REG_MAX_BP') == [1.8, 2.4, 3.2]
-  assert _literal(SCC_VISION_PY, '_A_LAT_REG_MAX_V') == [3.2, 3.2, 2.6]
-  stock_v = _literal(SCC_VISION_PY, '_ENTERING_SMOOTH_DECEL_V')
-  assert stock_v == [-0.2, -1.0]
-  assert _literal(SCC_VISION_PY, '_ENTERING_SMOOTH_DECEL_BP') == [1.3, 3.0]
-
-  floor_bp = _literal(SCC_VISION_PY, '_ENTERING_DECEL_FLOOR_BP')
-  floor_v = _literal(SCC_VISION_PY, '_ENTERING_DECEL_FLOOR_V')
-  assert floor_bp == [11.11, 13.89], 'floor の速度 BP (40/50 km/h) が変わっている'
-  assert floor_v == [-1.0, -0.5], 'floor の値が変わっている (高速端 -0.5 = 回生帯)'
-  assert floor_bp == sorted(floor_bp), 'np.interp は BP が昇順でないと黙って誤った値を返す'
-  # 設計意図 1: 低速端は stock テーブルが届かない深さ = 低速ではクリップが噛まない
-  assert floor_v[0] <= min(stock_v), \
-    '低速端の floor が stock テーブルより浅い = 低速でもクリップが噛む (PLN-6b の意図が壊れている)'
-  # 設計意図 2: ENTERING の runaway 域に入らない (v_target が負に走り TURNING に遷移しなくなる)
-  assert min(floor_v) >= -1.4, 'floor が -1.4 より深い = ENTERING runaway 域'
-
-  assert re.search(r'np\.interp\(\s*self\.v_ego,\s*_ENTERING_DECEL_FLOOR_BP,\s*_ENTERING_DECEL_FLOOR_V\s*\)',
-                   _read(SCC_VISION_PY)), \
-    'floor が速度で引かれていない = 定数だけ載って interp が効いていない'
-  assert re.search(r'max\(float\(a_target\),\s*float\(decel_floor\)\)', _read(SCC_VISION_PY)), \
-    'ENTERING の減速に floor を当てる行が無い = 定数だけ載ってクリップが効いていない'
-
-
 def test_chestnut_model_catalog_url_survives():
   """chestnut のモデルカタログは **v25** 以上であること (09-06 に GS 側で先行 → 09-07 の追従で上流に吸収)。
 
@@ -765,13 +725,6 @@ def test_chestnut_model_catalog_url_survives():
   assert m, 'chestnut のカタログ URL が消えている (CTM が選べなくなる)'
   assert int(m.group(1)) >= 25, \
     f'chestnut のカタログが v{m.group(1)} = 追従で古い catalog に戻った疑い (CTM が選べなくなる)'
-
-
-def test_scc_map_gating_survives():
-  """SCC-M: GPS が古いときに地図由来の減速を使わないためのゲート。"""
-  assert _literal(SCC_MAP_PY, 'GPS_STALE_S') == 2.0
-  src = _read(SCC_MAP_PY)
-  assert 'V_TARGET_REJECT' in src, 'V_TARGET_REJECT が落ちている'
 
 
 # ===========================================================================
@@ -952,7 +905,8 @@ GS_TOUCHED_FILES = [
   VALUES_PY, INTERFACE_PY, CARCONTROLLER_PY,
   LONGCONTROL_PY, DRIVE_HELPERS_PY, LONG_MPC_PY,
   MODELD_PY, NNLC_PY, TORQUE_EXT_BASE_PY,
-  SCC_VISION_PY, SCC_MAP_PY,
+  # 12-06: SCC Vision / SCC Map (vision_controller.py・map_controller.py) と osm_map_data.py は外した。c4 は 12-04 から両方 OFF で、
+  # カーブは上流のカーブ減速 (PLN-16) が受け持つ。3 つとも上流と同一に戻した (GS の調整 PLN-6 / PLN-1_3 は 6748ed8653 にある)
   MICI_MODELS_PY, MICI_TOGGLES_PY,
   'openpilot/selfdrive/controls/controlsd.py',
   'openpilot/selfdrive/controls/lib/latcontrol_torque.py',
@@ -960,7 +914,7 @@ GS_TOUCHED_FILES = [
   PANDAD_CC, SPI_CC,
   # 09-03 追加
   CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, MODELD_HELPERS_PY,
-  PROCESS_PY, PROCESS_CONFIG_PY, OSM_MAP_DATA_PY,
+  PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
 
@@ -1415,23 +1369,6 @@ def test_tinygrad_usb_reload_v3_survives():
   assert -1 not in (i_reset, i_release, i_raw, i_setcfg), f'呼び出しが見つからない: {(i_reset, i_release, i_raw, i_setcfg)}'
   assert i_reset < i_release < i_raw < i_setcfg, \
     'reset_device → release_interface → _gs_raw_release → set_configuration の順が崩れている'
-
-
-def test_pln1_3_map_fix_freshness_stamp_survives():
-  """PLN-1_3 (08-08): localizer が invalid の間も last fix を書き続けるので、鮮度と有効性を印して消費側が拒否できるようにする。
-
-  ⚠ `unixMillis` は壁時計が要点 (消費側が自分の now() と比べる) — ruff TID251 除外は意図的 (585a54daeb)。
-  """
-  src = _read(OSM_MAP_DATA_PY)
-  assert re.search(r'"valid":\s*bool\(self\.localizer_valid\)', src), 'valid 印が落ちている'
-  assert re.search(r'"unixMillis":\s*int\(time\.time\(\)\s*\*\s*1e3\)', src), 'unixMillis 印が落ちている (壁時計で押すこと)'
-  # 10-19: upstream が SCC-M の位置を gpsLocation(External) 直読みに変えたので、消費側の判定は
-  # gps_fix_ok (alive/valid/hasFix/(0,0)/受信 2 秒以内) に移した。⚠ 鮮度は monotonic の受信時刻で見る
-  scc = _read(SCC_MAP_PY)
-  fix_ok = scc.split('def gps_fix_ok')[1].split('\ndef ')[0]
-  for needed in ('sm.alive[service]', 'sm.valid[service]', 'gps.hasFix', 'sm.recv_time[service]', 'GPS_STALE_S'):
-    assert needed in fix_ok, f'SCC-M の GPS 判定から {needed} が落ちた = 古い/無効な位置で地図制御が動く'
-  assert 'if not gps_fix_ok(sm, self.gps_location_service):' in scc, 'update_calculations が GPS 判定を見ていない'
 
 
 def test_mici_update_hash_first_survives():

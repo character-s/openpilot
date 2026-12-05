@@ -1,17 +1,16 @@
 import json
 import math
 import platform
-import time
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import custom
-from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.navd.helpers import Coordinate
+from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
 
 MapState = VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.MapState
 
@@ -29,35 +28,6 @@ TARGET_OFFSET = 1.0  # seconds - This controls how soon before the curve you rea
                      # done to keep the distance calculations consistent but results in the offset actually being less
                      # time than specified depending on how much of a speed differential there is between v_ego and the
                      # target velocity.
-
-# GS450h PLN-1_3: mapd hands us targets computed from hand-drawn OSM node jitter, and it does so even
-# while the localizer has no fix at all (LastGPSPosition still (0, 0) or km off after a cold start).
-# Two guards below:
-#   * GPS_STALE_S: drop every target unless the fix behind it is fresh and flagged valid.
-#   * V_TARGET_REJECT: a sub-15 km/h "curve" on a city street is node noise, not a curve.
-#     Rejecting it is honest; the old max(v_target, MIN_V) clip merely repainted every bogus
-#     target as a plausible-looking 20.0 km/h, which is what hid the bug for so long.
-GPS_STALE_S = 2.0
-V_TARGET_REJECT = 15 * CV.KPH_TO_MS
-
-
-def gps_fix_ok(sm: messaging.SubMaster, service: str) -> bool:
-  """Whether the GPS fix in sm[service] can be trusted for map matching (PLN-1_3).
-
-  10-19 upstream reads the position straight from gpsLocation(External) instead of mapd's
-  LastGPSPosition param; the same guards apply: alive/valid, an actual fix, not (0, 0), and fresh
-  (received within GPS_STALE_S).
-  """
-  if not (sm.alive[service] and sm.valid[service]):
-    return False
-  gps = sm[service]
-  if not gps.hasFix:
-    return False
-  if abs(gps.latitude) < 1e-6 and abs(gps.longitude) < 1e-6:  # (0, 0) = never fixed
-    return False
-  # ⚠ 鮮度は受信時刻 (monotonic) で見る。GPS の unixTimestampMillis と c4 の時計を比べると、時計が
-  #   ずれているだけで SCC-M が黙り続ける (上流の speed_limit_resolver は monotonic と unix を混ぜて引いている)
-  return (time.monotonic() - sm.recv_time[service]) <= GPS_STALE_S
 
 
 def velocities_from_param(param: str, params: Params):
@@ -121,10 +91,8 @@ class SmartCruiseControlMap:
     self.target_velocities = velocities_from_param("MapTargetVelocities", self.mem_params) or []
 
   def get_v_target_from_control(self) -> float:
-    # No MIN_V clip here on purpose: targets below V_TARGET_REJECT are dropped in
-    # update_calculations, so anything that reaches this point is a target we actually believe.
     if self.is_active:
-      return self.v_target
+      return max(self.v_target, MIN_V)
 
     return V_CRUISE_UNSET
 
@@ -135,21 +103,9 @@ class SmartCruiseControlMap:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.enabled = self.params.get_bool("SmartCruiseControlMap")
 
-  def reset_target(self) -> None:
-    self.target_velocities = []
-    self.v_target = 0.0
-    self.target_lat = 0.0
-    self.target_lon = 0.0
-
   def update_calculations(self, sm: messaging.SubMaster) -> None:
     gps = sm[self.gps_location_service]
     self.last_position = Coordinate(gps.latitude, gps.longitude)
-
-    if not gps_fix_ok(sm, self.gps_location_service):
-      # Stale, missing or never-fixed position: whatever mapd matched, it matched it somewhere
-      # else. Silence map control entirely instead of steering off a guess.
-      self.reset_target()
-      return
     lat = self.last_position.latitude
     lon = self.last_position.longitude
 
@@ -229,13 +185,6 @@ class SmartCruiseControlMap:
         min_v = tv
         target_lat = lat
         target_lon = lon
-
-    # Reject instead of clip: a target this low on a road we are driving at 40-60 km/h is mapd
-    # reading hand-drawn OSM node jitter as curvature, not a curve that exists.
-    if 0.0 < min_v < V_TARGET_REJECT:
-      min_v = 100.0
-      target_lat = 0.0
-      target_lon = 0.0
 
     if self.v_target < min_v and not (self.target_lat == 0 and self.target_lon == 0):
       for i in range(len(forward_points)):

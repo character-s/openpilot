@@ -6,7 +6,6 @@ See the LICENSE.md file in the root directory for more details.
 """
 import json
 import platform
-import time
 
 from openpilot.common.params import Params
 from openpilot.sunnypilot.mapd.live_map_data.base_map_data import BaseMapData
@@ -32,10 +31,6 @@ class OsmMapData(BaseMapData):
     params = {
       "latitude": self.last_position.latitude,
       "longitude": self.last_position.longitude,
-      # PLN-1_3: stamped so consumers (map_controller.position_from_param) can reject a stale/invalid fix.
-      "valid": bool(self.localizer_valid),
-      # wall clock on purpose: consumers age this against their own now()
-      "unixMillis": int(time.time() * 1e3),  # noqa: TID251
     }
 
     if self.last_bearing is not None:
