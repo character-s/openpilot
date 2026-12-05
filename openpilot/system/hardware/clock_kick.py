@@ -17,8 +17,20 @@ limits are all idle), so the trigger here is the symptom: selfdrivedLagging show
 Only the step down is proven. Every other kick steps up instead, so the log shows whether that works too
 (user request, 2026-12-04). Each kick is logged as `big_core_clock_kick`.
 
+2026-12-05: on the first long trip the lagging trigger fired twice (routes 18d and 18f, 97 s and 83 s into the
+drive) and one step down cleared it both times. Since AGNOS 20.6 the state shows up far more often (3 of 13
+drives, before that once in about 570), and it took over 80 s of a slow core 4 before selfdrived complained,
+with a red "TAKE CONTROL IMMEDIATELY" on screen when it did. So the cluster is now also measured directly a few
+seconds into every drive: the same Python loop is timed (thread CPU time, so preemption does not count) on the
+little and on the big cores. Healthy big cores need 0.40 of the little cores' time (0.38-0.41 over 300
+measurements on the device, offroad). Collapsed ones were not measured with this loop; the real clock was 0.42-0.45
+of the requested one on route 189 and another Python loop took 2.2-2.3 times as long, so about 0.9 is expected.
+A slow reading kicks right away, and every kick is followed by another measurement that decides whether the other
+direction is tried. Each measurement is logged as `big_core_clock_probe`.
+
 Heavy imports stay inside the functions so the policy can be unit tested without the device stack.
 """
+import os
 import time
 from collections import deque
 
@@ -34,6 +46,16 @@ MAX_KICKS = 6       # per drive; lagging that survives this many kicks has anoth
 HOLD = 0.2          # [s] time spent on the neighbouring frequency
 OFFROAD_GAP = 5.0   # [s] no onroadEvents for this long = the drive ended
 
+PROBE_AT = 8.0          # [s] into the drive: first measurement (set_power_save has brought the big cores up by then)
+PROBE_RETRY = 5.0       # [s] until the next try when it could not be measured (big cores still offline)
+PROBE_TRIES = 6         # unmeasurable this many times in a row = no more measuring in this drive
+PROBE_RECHECK = 1.0     # [s] after a kick: measure again
+PROBE_LITTLE = (0, 1, 2, 3)
+PROBE_BIG = (5, 6, 7)   # not core 4: card / controlsd / selfdrived run there with realtime priority
+PROBE_LOOPS = 6000      # iterations of _spin per sample: about 2 ms on a healthy big core, 5 ms on a little one
+PROBE_REPEATS = 5       # samples per cluster, the median is used
+SLOW_RATIO = 0.60       # big / little CPU time above this = collapsed. Healthy 0.38-0.41 (measured), collapsed about 0.9 (expected)
+
 
 class ClockKickPolicy:
   """Decides when to kick. Pure, time is passed in."""
@@ -46,6 +68,32 @@ class ClockKickPolicy:
     self.slots: deque[int] = deque()
     self.last_kick_t: float | None = None
     self.kicks = 0
+    self.next_probe_t: float | None = t + PROBE_AT
+    self.probe_fails = 0
+
+  def _kick(self, t: float) -> str:
+    self.kicks += 1
+    self.last_kick_t = t
+    self.slots.clear()
+    self.next_probe_t = t + PROBE_RECHECK   # the measurement tells whether it worked
+    self.probe_fails = 0
+    return 'down' if self.kicks % 2 == 1 else 'up'
+
+  def probe_due(self, t: float) -> bool:
+    return self.next_probe_t is not None and t >= self.next_probe_t
+
+  def on_probe(self, t: float, slow: bool | None) -> str | None:
+    """Takes a measurement (None = could not be measured). Returns 'down' or 'up' when the cluster should be kicked now."""
+    if slow is None:
+      self.probe_fails += 1
+      self.next_probe_t = t + PROBE_RETRY if self.probe_fails < PROBE_TRIES else None
+      return None
+    self.probe_fails = 0
+    if not slow or self.kicks >= MAX_KICKS:
+      self.next_probe_t = None   # healthy, or nothing left to try: lagging is the only trigger from here on
+      return None
+    # measured directly, so neither the warmup nor the cooldown of the lagging trigger applies
+    return self._kick(t)
 
   def update(self, t: float, lagging: bool) -> str | None:
     """Returns 'down' or 'up' when the cluster should be kicked now, else None."""
@@ -61,10 +109,7 @@ class ClockKickPolicy:
       return None
     if self.last_kick_t is not None and t - self.last_kick_t < COOLDOWN:
       return None
-    self.kicks += 1
-    self.last_kick_t = t
-    self.slots.clear()
-    return 'down' if self.kicks % 2 == 1 else 'up'
+    return self._kick(t)
 
 
 def neighbour_freq(cur: int, available: list[int], direction: str) -> int | None:
@@ -95,6 +140,41 @@ def kick(direction: str, write=None, sleep=time.sleep) -> tuple[int, int] | None
   return cur, via
 
 
+def _spin(n: int) -> int:
+  x = 1
+  for _ in range(n):
+    x = (x * 1103515245 + 12345) & 0x7fffffff
+  return x
+
+
+def cpu_time_on(cpus, setaffinity, clock) -> float:
+  """Median thread CPU time [s] of the same loop while the calling thread is pinned to `cpus`."""
+  setaffinity(0, set(cpus))
+  samples = []
+  for _ in range(PROBE_REPEATS):
+    t0 = clock()
+    _spin(PROBE_LOOPS)
+    samples.append(clock() - t0)
+  return sorted(samples)[len(samples) // 2]
+
+
+def probe(setaffinity=None, getaffinity=None, clock=time.thread_time) -> tuple[float, float, float] | None:
+  """Returns (big / little, big [ms], little [ms]) for the same loop, or None when it cannot be measured."""
+  setaffinity = setaffinity or os.sched_setaffinity
+  getaffinity = getaffinity or os.sched_getaffinity
+  old = getaffinity(0)
+  try:
+    little = cpu_time_on(PROBE_LITTLE, setaffinity, clock)
+    big = cpu_time_on(PROBE_BIG, setaffinity, clock)
+  except OSError:
+    return None   # no core of the cluster is online
+  finally:
+    setaffinity(0, old)   # only this thread moved, and it always goes back
+  if little <= 0 or big <= 0:
+    return None
+  return big / little, big * 1e3, little * 1e3
+
+
 def _run(end_event) -> None:
   import openpilot.cereal.messaging as messaging
   from openpilot.common.swaglog import cloudlog
@@ -103,6 +183,14 @@ def _run(end_event) -> None:
   sock = messaging.sub_sock('onroadEvents', timeout=1000)
   policy = ClockKickPolicy()
   last_msg_t: float | None = None
+
+  def do_kick(direction: str, why: str, now: float) -> None:
+    try:
+      freqs = kick(direction)
+      cloudlog.event("big_core_clock_kick", direction=direction, kick=policy.kicks, freqs=freqs, why=why,
+                     drive_t=round(now - policy.t_start, 1))
+    except Exception:
+      cloudlog.exception("big_core_clock_kick failed")
 
   while not end_event.is_set():
     msgs = messaging.drain_sock(sock, wait_for_one=True)
@@ -115,15 +203,24 @@ def _run(end_event) -> None:
       policy.reset(now)   # first onroadEvents of a drive
     last_msg_t = now
 
+    if policy.probe_due(now):
+      try:
+        r = probe()
+      except Exception:
+        cloudlog.exception("big_core_clock_probe failed")
+        r = None
+      slow = None if r is None else r[0] > SLOW_RATIO
+      cloudlog.event("big_core_clock_probe", slow=slow, ratio=None if r is None else round(r[0], 3),
+                     big_ms=None if r is None else round(r[1], 2), little_ms=None if r is None else round(r[2], 2),
+                     kicks=policy.kicks, drive_t=round(now - policy.t_start, 1))
+      direction = policy.on_probe(now, slow)
+      if direction is not None:
+        do_kick(direction, 'probe', now)
+
     lagging = any(str(e.name) == 'selfdrivedLagging' for m in msgs for e in m.onroadEvents)
     direction = policy.update(now, lagging)
-    if direction is None:
-      continue
-    try:
-      freqs = kick(direction)
-      cloudlog.event("big_core_clock_kick", direction=direction, kick=policy.kicks, freqs=freqs, drive_t=round(now - policy.t_start, 1))
-    except Exception:
-      cloudlog.exception("big_core_clock_kick failed")
+    if direction is not None:
+      do_kick(direction, 'lagging', now)
 
 
 def clock_kick_thread(end_event) -> None:

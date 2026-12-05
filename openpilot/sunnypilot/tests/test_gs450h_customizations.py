@@ -1553,6 +1553,113 @@ def test_clock_kick_moves_cap_one_step_and_back(tmp_path):
   assert ck.kick('down', write=write, sleep=sleeps.append) is None and calls == []
 
 
+def test_clock_kick_probe_kicks_before_any_lagging():
+  """12-05: 警告を待たず、走り出しに big core の速さを測って遅ければすぐ蹴る。
+
+  長距離 (12-04 夜〜12-05) で自動復旧が 2 回発動した (route 18d・18f)。どちらも 1 回で治ったが、selfdrivedLagging が出るまで
+  83〜97 秒かかり、出た瞬間に赤い「TAKE CONTROL IMMEDIATELY」が約 2 秒出た。AGNOS 20.6 になってから 13 走行で 3 回と頻度も上がった。
+  同じ計算を小 core と big core で回した CPU 時間の比は、正常 0.38〜0.41 (12-05 に c4 の上で 300 回測った。offroad)。
+  悪い状態はこのループでは未測定で、route 189 の実クロック (表示の 0.42〜0.45 倍) から 0.9 前後の見込み。0.60 を境に分ける。
+  ⚠ 走行中 (高負荷) の正常値は未測定。配布後の最初の走行で swaglog の big_core_clock_probe を見る。
+  """
+  ck = _load_clock_kick()
+  assert 0.41 * 1.4 < ck.SLOW_RATIO < 0.9 / 1.3, '境目が正常値か悪い状態の値に近すぎる'
+  assert 4 not in ck.PROBE_BIG, 'core 4 は card / controlsd / selfdrived が RT で使っている'
+  assert ck.PROBE_AT < ck.WARMUP, 'lagging を数え始める前に測り終える'
+
+  # 正常: 走り出し 8 秒で 1 回測って終わり。以後は測らない (lagging だけが引き金)
+  p = ck.ClockKickPolicy()
+  p.reset(100.0)
+  assert not p.probe_due(100.0 + ck.PROBE_AT - 0.1) and p.probe_due(100.0 + ck.PROBE_AT)
+  assert p.on_probe(108.0, False) is None
+  assert not any(p.probe_due(108.0 + k) for k in range(1, 3600)) and p.kicks == 0
+
+  # 悪い状態: 測った時点ですぐ下げる (走り出し 20 秒の待ちは関係ない)。1 秒後に測り直して、治っていれば終わり
+  p.reset(0.0)
+  assert p.on_probe(8.0, True) == 'down'
+  assert not p.probe_due(8.5) and p.probe_due(8.0 + ck.PROBE_RECHECK)
+  assert p.on_probe(9.0, False) is None and not p.probe_due(100.0) and p.kicks == 1
+  # 蹴った直後に残っていた lagging では、20 秒の間は蹴らない
+  assert all(p.update(9.0 + k, True) is None for k in range(19))
+
+  # 治っていなければ、測り直すたびに向きを替えて 6 回まで
+  p.reset(0.0)
+  t, fired = 8.0, []
+  while p.probe_due(t):
+    d = p.on_probe(t, True)
+    fired.append(d)
+    t += ck.PROBE_RECHECK
+  assert fired == ['down', 'up', 'down', 'up', 'down', 'up', None], fired
+  assert p.kicks == ck.MAX_KICKS and p.update(500.0, True) is None
+
+  # lagging で蹴ったあとも 1 秒後に測り直す。まだ遅ければ 20 秒待たずに逆向き
+  p.reset(0.0)
+  assert p.on_probe(8.0, False) is None
+  assert p.update(40.0, True) == 'down'
+  assert p.probe_due(40.0 + ck.PROBE_RECHECK)
+  assert p.on_probe(41.0, True) == 'up'
+  assert p.on_probe(42.0, False) is None and p.kicks == 2
+
+  # 測れない (big core がまだ offline) ときは 5 秒おきに 6 回まで試してやめる
+  p.reset(0.0)
+  t, tries = 8.0, 0
+  while p.probe_due(t):
+    assert p.on_probe(t, None) is None
+    tries += 1
+    t += ck.PROBE_RETRY
+  assert tries == ck.PROBE_TRIES and p.kicks == 0
+  # 途中で測れたら数え直す
+  p.reset(0.0)
+  assert p.on_probe(8.0, None) is None and p.on_probe(13.0, None) is None
+  assert p.on_probe(18.0, True) == 'down' and p.probe_fails == 0
+
+
+def test_clock_kick_probe_measures_ratio_and_restores_affinity():
+  """測定 = このスレッドだけ小 core → big core に移して同じループの CPU 時間を取り、必ず元の core へ戻す。"""
+  ck = _load_clock_kick()
+  moves = []
+  now = [0.0]
+  cost = {frozenset(ck.PROBE_LITTLE): 0.0100, frozenset(ck.PROBE_BIG): 0.0040}   # c4 の実測に近い値 (小 5.2ms / big 2.1ms)
+  cur = [None]
+
+  def setaffinity(pid, cpus):
+    assert pid == 0, '動かすのは呼んだスレッドだけ'
+    moves.append(frozenset(cpus))
+    cur[0] = frozenset(cpus)
+
+  def clock():
+    # 呼ばれるたびに、今いる cluster の cost の半分だけ進む = 1 サンプル (t0 → t1) の長さは cost / 2
+    now[0] += cost.get(cur[0], 0.0) / 2
+    return now[0]
+
+  home = frozenset({0, 1, 2, 3, 4, 5, 6, 7})
+  r = ck.probe(setaffinity=setaffinity, getaffinity=lambda pid: set(home), clock=clock)
+  assert r is not None
+  ratio, big_ms, little_ms = r
+  assert abs(ratio - 0.40) < 0.01 and abs(big_ms - 2.0) < 0.01 and abs(little_ms - 5.0) < 0.01, r
+  assert ratio < ck.SLOW_RATIO
+  assert moves == [frozenset(ck.PROBE_LITTLE), frozenset(ck.PROBE_BIG), home], moves
+
+  # 悪い状態の数字 (big が小 core より少し遅い) は境目を越える
+  cost[frozenset(ck.PROBE_BIG)] = 0.0090
+  moves.clear()
+  assert ck.probe(setaffinity=setaffinity, getaffinity=lambda pid: set(home), clock=clock)[0] > ck.SLOW_RATIO
+
+  # big core が 1 個も online でない (省電力中) → 測れない。それでも元の core へ戻す
+  moves.clear()
+
+  def offline(pid, cpus):
+    moves.append(frozenset(cpus))
+    if frozenset(cpus) == frozenset(ck.PROBE_BIG):
+      raise OSError(22, 'Invalid argument')
+  assert ck.probe(setaffinity=offline, getaffinity=lambda pid: set(home), clock=clock) is None
+  assert moves[-1] == home, moves
+
+  src = _read(CLOCK_KICK_PY)
+  assert 'clock=time.thread_time' in src, '壁時計で測ると、RT プロセスに割り込まれた時間まで数えてしまう'
+  assert src.count('do_kick(direction,') == 2 and "do_kick(direction, 'probe', now)" in src and "do_kick(direction, 'lagging', now)" in src
+
+
 def test_clock_kick_thread_registered_and_never_kills_hardwared(monkeypatch):
   """hardwared はスレッドが 1 本でも死ぬと全体が終わる。復旧スレッドは中で何が起きても死なない。"""
   import sys
