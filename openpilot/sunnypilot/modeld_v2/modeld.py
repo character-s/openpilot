@@ -10,8 +10,6 @@ from collections.abc import Callable
 from functools import partial
 import gc
 import os
-import sys
-import traceback
 os.environ['GMMU'] = '0'
 from tinygrad.device import Device
 import numpy as np
@@ -21,7 +19,8 @@ from setproctitle import setproctitle
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.hardware import COMMA_HARDWARE
-from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut, reset_chestnut
+from openpilot.selfdrive.modeld.helpers import chestnut_present, wait_for_chestnut
+from openpilot.sunnypilot.modeld_v2.chestnut_recover import reset_chestnut, exit_after_crash
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from openpilot.cereal.services import SERVICE_LIST
@@ -574,21 +573,5 @@ if __name__ == "__main__":
     cloudlog.warning(f"child {PROCESS_NAME} got SIGINT")
   except Exception:
     cloudlog.exception("modeld exception")
-    # GS450h: eGPU で走っていたなら死ぬ直前に USB をリセットしておく (reset_chestnut 参照)。
-    # manager 側の再起動 (restart_on_crash) と対で効く。
-    try:
-      if Params().get_bool("ChestnutActive"):
-        reset_chestnut()
-    except Exception:
-      cloudlog.exception("reset_chestnut on crash failed")
-    # GS450h: ⚠⚠ eGPU を開いていたら interpreter の後始末を飛ばして即座に死ぬ。
-    # 普通に raise すると atexit の tinygrad `Device.finalize()` (fini・バッファ解放) が **ハングした /
-    # いま reset した** GPU に timeout 待ちを積み上げ、プロセスが ~5 分死なない。manager は exitcode が
-    # 出るまで再起動できない (reap_if_crashed) ので、その間 big は戻らない (09-24 実車で 2 回とも 4 分 50 秒)。
-    from tinygrad.device import Device
-    if "AMD" in Device._opened_devices:
-      traceback.print_exc()
-      sys.stdout.flush()
-      sys.stderr.flush()
-      os._exit(1)
+    exit_after_crash()  # GS450h: eGPU を開いていたら USB をリセットして即終了する (戻らない)。開いていなければ下の raise で落ちる
     raise

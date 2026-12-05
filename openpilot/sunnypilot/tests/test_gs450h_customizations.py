@@ -62,6 +62,7 @@ LONG_PLANNER_PY = 'openpilot/selfdrive/controls/lib/longitudinal_planner.py'
 RADARD_PY = 'openpilot/selfdrive/controls/radard.py'
 SELFDRIVED_PY = 'openpilot/selfdrive/selfdrived/selfdrived.py'
 MODELD_HELPERS_PY = 'openpilot/selfdrive/modeld/helpers.py'
+CHESTNUT_RECOVER_PY = 'openpilot/sunnypilot/modeld_v2/chestnut_recover.py'
 BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
 PROCESS_PY = 'openpilot/system/manager/process.py'
 PROCESS_CONFIG_PY = 'openpilot/system/manager/process_config.py'
@@ -802,14 +803,19 @@ def test_crash_exit_skips_tinygrad_finalize():
   timeout 待ちを積み上げる。manager は exitcode が出るまで再起動できない ⇒ eGPU を開いていたら
   例外の記録と reset の **後で** `os._exit` する。⚠ 順序が逆だと traceback と USB reset を失う。
   ⚠ 12-04: 落ちる直前のスナップショット (stdio / dmesg / chestnut) は外した。
+  12-06: reset と即終了は chestnut_recover.exit_after_crash にまとめ、modeld.py からは 1 行で呼ぶ。
   """
   src = _read(MODELD_PY)
   main = src[src.index('if __name__ == "__main__":'):]
-  assert '"AMD" in Device._opened_devices' in main and 'os._exit(1)' in main, \
-    'crash 時に interpreter の後始末を飛ばしていない (終了に ~5 分かかり big が戻らない)'
   # ⚠ 10-08 追従: 上流が sentry を廃止したので、crash の記録は cloudlog.exception に変わった
-  for step in ('cloudlog.exception("modeld exception")', 'reset_chestnut()'):
-    assert main.index(step) < main.index('os._exit(1)'), f'{step} より先に os._exit している (記録/復帰を失う)'
+  assert main.index('cloudlog.exception("modeld exception")') < main.index('exit_after_crash()') < main.rindex('raise'), \
+    'crash の記録 → exit_after_crash → raise の順が崩れた (記録を失う / eGPU を開いていないときに落ちなくなる)'
+  rec = _read(CHESTNUT_RECOVER_PY)
+  body = rec[rec.index('def exit_after_crash('):]
+  assert '"AMD" in Device._opened_devices' in body and 'os._exit(1)' in body, \
+    'crash 時に interpreter の後始末を飛ばしていない (終了に ~5 分かかり big が戻らない)'
+  for step in ('reset_chestnut()', 'traceback.print_exc()'):
+    assert body.index(step) < body.index('os._exit(1)'), f'{step} より先に os._exit している (記録/復帰を失う)'
 
 
 def test_long_smooth_cap_survives():
@@ -913,7 +919,8 @@ GS_TOUCHED_FILES = [
   # 12-04: latcontrol_torque_ext.py は外した。上流 #2125 が NNL-8 と同じ「base の PID を渡さない」を入れたので、上流と同一になった
   PANDAD_CC, SPI_CC,
   # 09-03 追加
-  CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, MODELD_HELPERS_PY,
+  # 12-06: selfdrive/modeld/helpers.py は外した。eGPU の復帰 (reset_chestnut ほか) を chestnut_recover.py へ出し、上流と同一に戻した
+  CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, CHESTNUT_RECOVER_PY,
   PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
@@ -1269,13 +1276,26 @@ def test_modeld_keeps_raise_and_restart_instead_of_small_fallback():
     'model.run が例外を握る try の中に戻った / 呼び出しの形が変わった'
 
 
-GS_MODELD_HELPERS = ['chestnut_device_path', 'reset_chestnut', 'USBDEVFS_RESET']
+GS_CHESTNUT_RECOVER = ['chestnut_device_path', 'reset_chestnut', 'exit_after_crash', 'USBDEVFS_RESET']
 
 
-@pytest.mark.parametrize('name', GS_MODELD_HELPERS)
-def test_gs_modeld_helper_survives(name):
-  """helpers.py の GS 追加分。⚠ 上流 master (09-01) が同じファイルの import 行を書き換えたので次の追従で実競合する。"""
-  assert name in _toplevel_names(MODELD_HELPERS_PY), f'{MODELD_HELPERS_PY} から {name} が消えた'
+@pytest.mark.parametrize('name', GS_CHESTNUT_RECOVER)
+def test_gs_chestnut_recover_survives(name):
+  """eGPU が固まったあとの復帰 (GS 追加分)。12-06 に上流の helpers.py から chestnut_recover.py へ出した。"""
+  assert name in _toplevel_names(CHESTNUT_RECOVER_PY), f'{CHESTNUT_RECOVER_PY} から {name} が消えた'
+
+
+def test_chestnut_recover_finds_device_like_upstream():
+  """chestnut_recover.chestnut_device_path は、上流の helpers.chestnut_present と同じ見分け方を写して持っている
+  (上流は bool しか返さないので、リセットに要る sysfs のディレクトリは自前で探す)。
+
+  ⚠ 上流が見分け方を変えたらここが落ちる → chestnut_recover.py も同じに直す。直さないと USB リセットが黙って空振りする。
+  """
+  rule = 'if is_chestnut_usb_id(*usb_id) and product == CHESTNUT_USB_PRODUCT:'
+  assert rule in _read(MODELD_HELPERS_PY), '上流の chestnut の見分け方が変わった (chestnut_recover.py を合わせる)'
+  assert rule in _read(CHESTNUT_RECOVER_PY), 'chestnut_recover.py の見分け方が上流と違う'
+  # modeld.py は GS の後始末を chestnut_recover から取る (helpers.py は上流のまま)
+  assert 'from openpilot.sunnypilot.modeld_v2.chestnut_recover import reset_chestnut, exit_after_crash' in _read(MODELD_PY)
 
 
 def test_blendful_wide_lane_guard_survives():
