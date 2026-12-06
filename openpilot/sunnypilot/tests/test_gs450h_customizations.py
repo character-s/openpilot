@@ -922,6 +922,7 @@ GS_TOUCHED_FILES = [
   # 09-03 追加
   # 12-06: selfdrive/modeld/helpers.py は外した。eGPU の復帰 (reset_chestnut ほか) を chestnut_recover.py へ出し、上流と同一に戻した
   CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, CHESTNUT_RECOVER_PY, ALERT_DEBOUNCE_PY,
+  'openpilot/selfdrive/controls/lib/lead_creep.py',  # 12-07 PLN-17: 止まった列で前車に付いていく (GS 専用の新規ファイル)
   PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
@@ -1635,3 +1636,123 @@ def test_clock_kick_thread_registered_and_never_kills_hardwared(monkeypatch):
   ck.clock_kick_thread(ev)   # 例外を外へ出さず、end_event まで待って戻る
   assert logged == ['clock_kick_thread stopped']
   assert "str(e.name) == 'selfdrivedLagging'" in _read(CLOCK_KICK_PY), 'modeldLagging など別の lagging では動かさない'
+
+
+# ===========================================================================
+# PLN-17 (12-07): 止まった列で前車に付いていく (lead_creep.py)
+# ===========================================================================
+
+LEAD_CREEP_PY = 'openpilot/selfdrive/controls/lib/lead_creep.py'
+
+
+def _lead_creep():
+  """lead_creep.py は標準ライブラリだけで書いてある (openpilot を import しない) ので、そのまま読み込んで動かす。"""
+  import importlib.util
+  spec = importlib.util.spec_from_file_location('gs_lead_creep', REPO_ROOT / LEAD_CREEP_PY)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def _creep_run(mod, frames, creep=None, big=True):
+  """frames = (車間 or None, 前車速度, 止まっているか, v_ego, ウインカー, モデルの止まれ, MPC の止まれ) の列。フレームごとの戻り値を返す。"""
+  import types
+  creep = creep or mod.LeadCreep(0.05)
+  out = []
+  for d, vl, still, v, blink, e2e_stop, mpc_stop in frames:
+    lead = types.SimpleNamespace(present=d is not None, dRel=d or 0.0, vLead=vl)
+    cs = types.SimpleNamespace(standstill=still, leftBlinker=blink, rightBlinker=False)
+    out.append(creep.update(lead, cs, v, big, e2e_stop, mpc_stop))
+  return out, creep
+
+
+def _lead_pulls_away(d0=4.5, v=1.2, n=80, blink=False, e2e_stop=True, mpc_stop=False):
+  """止まっている自車の前で、前車が v [m/s] で前へ進んでいく (20Hz)。既定はモデルが止まれのまま・MPC は出ろ。"""
+  return [(d0 + v * 0.05 * i, v, True, 0.0, blink, e2e_stop, mpc_stop) for i in range(n)]
+
+
+def test_pln17_lead_creep_releases_when_tracked_lead_moves_away():
+  """12-04 route 189 seg1 の形: 前車が詰めていくのにモデルの止まれが下りない → 前車が 3m 進んだ所で外す。"""
+  mod = _lead_creep()
+  out, _ = _creep_run(mod, _lead_pulls_away())
+  first = out.index(True)
+  travelled = 1.2 * 0.05 * first
+  assert 3.0 < travelled < 3.3, f'外すのが {travelled:.2f}m 進んだ所になった (3m の少し先のはず)'
+  assert all(out[first:]), '外したあと、止まったまま前車が動いている間は保つ'
+
+
+def test_pln17_lead_creep_ignores_short_shuffle_and_stationary_lead():
+  mod = _lead_creep()
+  # 前車が 2m だけ詰めて止まる = 付き合わない
+  frames = _lead_pulls_away(n=34) + [(4.5 + 2.0, 0.0, True, 0.0, False, True, False)] * 200
+  assert not any(_creep_run(mod, frames)[0])
+  # 動かない前車
+  assert not any(_creep_run(mod, [(5.3, 0.0, True, 0.0, False, True, False)] * 400)[0])
+  # 車間は 3m 超まで開いたが、前車の速度が「止まっている」のまま (vision の車間だけがずれた形。11-09 route 133 seg16 の後半)
+  frames = [(9.0 + 0.01 * i, 0.05, True, 0.0, False, True, False) for i in range(400)]
+  assert not any(_creep_run(mod, frames)[0]), '前車が動いていないのに外した'
+
+
+def test_pln17_lead_creep_restarts_count_when_lead_is_lost_or_jumps():
+  """11-09 route 133 seg16: 5.3m 前の前車の lead が消え、遠くの別の止まった物が lead になる。MPC は巡航加速を出すので、ここで外すと追突する。"""
+  mod = _lead_creep()
+  lost = ([(5.3, 0.0, True, 0.0, False, True, False)] * 60 + [(None, 0.0, True, 0.0, False, True, False)] * 100
+          + [(13.6, 0.0, True, 0.0, False, True, False)] * 200)
+  assert not any(_creep_run(mod, lost)[0]), 'lead を見失ったあと、遠くの止まった物で外した'
+  # 消えずに 1 フレームで別の物へ乗り換える (車間が飛ぶ)
+  jump = [(5.3, 0.0, True, 0.0, False, True, False)] * 60 + [(11.0, 0.0, True, 0.0, False, True, False)] * 200
+  assert not any(_creep_run(mod, jump)[0]), '車間が飛んだ先の止まった物で外した'
+  # 2.9m 進んだ所で 1 フレーム消える → 数え直し。そのあと 2m 進んだだけでは外さない
+  frames = _lead_pulls_away(n=49) + [(None, 0.0, True, 0.0, False, True, False)]
+  frames += [(4.5 + 2.9 + 1.2 * 0.05 * i, 1.2, True, 0.0, False, True, False) for i in range(34)]
+  assert not any(_creep_run(mod, frames)[0]), '見失う前に進んだ分を持ち越した'
+
+
+def test_pln17_lead_creep_needs_model_stop_mpc_go_no_blinker_and_big_model():
+  mod = _lead_creep()
+  assert not any(_creep_run(mod, _lead_pulls_away(blink=True))[0]), '右左折待ち (ウインカー中) に外した'
+  assert not any(_creep_run(mod, _lead_pulls_away(mpc_stop=True))[0]), 'MPC も止まれなのに外した'
+  assert not any(_creep_run(mod, _lead_pulls_away(e2e_stop=False))[0]), 'モデルが止まれを出していないのに True を返した (普通の発進に手を出さない)'
+  assert not any(_creep_run(mod, _lead_pulls_away(), big=False)[0]), 'small モデルで外した (検証したのは big だけ)'
+
+
+def test_pln17_lead_creep_ends_on_restop_timeout_speed_and_lost_lead():
+  mod = _lead_creep()
+  out, creep = _creep_run(mod, _lead_pulls_away())
+  assert out[-1]
+  d = 4.5 + 1.2 * 0.05 * 80
+  # 動き出す。発進直後は radar と vision の乗り換えで車間が飛ぶが、そこでは取り消さない
+  moving = [(d, 1.5, False, 0.8, False, True, False), (d + 2.5, 1.5, False, 1.0, False, True, False), (d + 2.4, 1.5, False, 1.2, False, True, False)]
+  out2, _ = _creep_run(mod, moving, creep)
+  assert all(out2), '動き出した直後の車間の飛びで取り消した (止まれが戻ってぎくしゃくする)'
+  # 止まり直したら終わり。そのまま前車が止まっていれば戻らない (停止保持はモデルの止まれに返す。11-11 route 138 seg94)
+  out3, _ = _creep_run(mod, [(5.0, 0.0, True, 0.0, False, True, False)] * 100, creep)
+  assert not any(out3), '止まり直したあとも外したまま (じりじり進む)'
+
+  # 外したのに動き出さない → GO_TIMEOUT で取り消す
+  out, creep = _creep_run(mod, _lead_pulls_away())
+  held, _ = _creep_run(mod, [(d, 0.0, True, 0.0, False, True, False)] * int(mod.GO_TIMEOUT / 0.05 + 5), creep)
+  assert held[0] and not held[-1], '動き出さないまま外しっぱなし'
+
+  # MAX_V を超えたら通常に戻す / lead が消えたら戻す
+  out, creep = _creep_run(mod, _lead_pulls_away())
+  assert not _creep_run(mod, [(d + 3, 3.0, False, mod.MAX_V, False, True, False)], creep)[0][0]
+  out, creep = _creep_run(mod, _lead_pulls_away())
+  assert not _creep_run(mod, [(None, 0.0, False, 1.0, False, True, False)], creep)[0][0]
+
+
+def test_pln17_planner_calls_lead_creep_and_constants_stay_safe():
+  mod = _lead_creep()
+  assert mod.LEAD_TRAVEL >= 3.0, '133 seg16 は vision の車間が 1.98m まで動く。2m 台に下げると余裕が無い'
+  assert mod.LEAD_MIN_V >= 0.3 and mod.LEAD_MOVING_T >= 0.3, '「前車が今も動いている」の条件が緩い (止まった物への乗り換えを通す)'
+  assert mod.MAX_V <= 3.0, 'ここを上げると、走行中にモデルの止まれを無視する範囲が広がる'
+  src = _read(LONG_PLANNER_PY)
+  pat = (r"if self\.lead_creep\.update\(sm\['radarState'\]\.leadOne, sm\['carState'\], v_ego, sm\['modelV2'\]\.big, " +
+         r"output_should_stop_e2e, output_should_stop_mpc\):\n\s+output_should_stop_e2e = False\n" +
+         r"\s+output_a_target_e2e = max\(output_a_target_e2e, output_a_target_mpc\)\n")
+  call = re.search(pat, src)
+  assert call, 'planner から lead_creep の呼び出しが消えた / 形が変わった'
+  assert 'self.lead_creep = LeadCreep(dt)' in src and 'self.lead_creep.reset()' in src, '生成か、縦が外れたときの reset が消えた'
+  # 呼ぶ場所: MPC とモデルの止まれが出そろったあと・PLN-9 (e2e を候補に入れるかの判定) より前
+  assert src.index('output_should_stop_mpc = should_stop(') < call.start() < src.index('if e2e_wants_decel('), 'lead_creep を呼ぶ位置がずれた'
+  assert LEAD_CREEP_PY in GS_TOUCHED_FILES

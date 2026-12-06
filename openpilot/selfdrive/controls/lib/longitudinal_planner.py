@@ -10,6 +10,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.selfdrive.controls.lib.lead_creep import LeadCreep  # GS450h PLN-17
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -182,6 +183,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
+    self.lead_creep = LeadCreep(dt)  # GS450h PLN-17
 
     self.v_desired_filter = FirstOrderFilter(init_v, V_DESIRED_RC, self.dt)
     self.e2e_path_accel = FirstOrderFilter(0.0, E2E_ACCEL_PATH_RC, self.dt)  # PLN-1_8
@@ -220,6 +222,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.a_cruise = self.output_a_target
       self.accel_boost.reset()
       self.curve_speed.reset()
+      self.lead_creep.reset()
 
     # Prevent divergence, smooth in current v_ego
     # PLN-14: 減速を計画している間の低速は実速度へ速く寄せる (self.output_a_target はここでは前回の目標)
@@ -295,6 +298,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
             and len(plan_v) > PLAN_GO_IDX and plan_v[PLAN_GO_IDX] > PLAN_GO_V):
       output_should_stop_e2e = False
       output_a_target_e2e = max(output_a_target_e2e, PLAN_GO_ACCEL)
+
+    # PLN-17: 止まった列で前車が前へ進んだのにモデルの止まれが下りない → 止まれを外し、加速は MPC (車間) に任せる。
+    # 外してよいかの判定は lead_creep.py (経緯と検証もそこ)。PLN-10 の lead あり版にあたる
+    if self.lead_creep.update(sm['radarState'].leadOne, sm['carState'], v_ego, sm['modelV2'].big, output_should_stop_e2e, output_should_stop_mpc):
+      output_should_stop_e2e = False
+      output_a_target_e2e = max(output_a_target_e2e, output_a_target_mpc)
 
     # PLN-11c: lead なしで止まるつもりのない e2e 減速は A_CRUISE_MIN (-0.3、制動灯側に入りにくい深さ) まで
     if (not sm['radarState'].leadOne.present and not output_should_stop_e2e and output_a_target_e2e > E2E_ACCEL_PATH_GATE
