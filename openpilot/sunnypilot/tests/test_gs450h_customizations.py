@@ -1059,26 +1059,29 @@ def _load_cruise_law():
   return ns
 
 
-def test_force_decel_brakes_harder_than_cruise_floor():
-  """上流 #39574 (12-08 追従): ドライバーが反応しない (forceDecel = 設定速度 0 で止めに行く) ときだけ、巡航候補の下限を -1.2 にする。
+def test_force_decel_keeps_shallow_cruise_floor():
+  """user 12-08「まえのまま」: 警告で op が降りる途中 / ドライバーが反応しないとき (forceDecel) の減速も、巡航と同じ -0.3 まで。
 
-  GS の巡航の下限は -0.3 (PLN-12、制動灯に入りにくい深さ)。これが forceDecel にも掛かると、止めに行く減速が -0.3 しか出ない
-  (上流の実測: -0.5 でも 13 m/s からの停止距離が 77m → 171m に伸びた)。前車も e2e の減速も無い道でドライバーが眠ったときの最後の手段。
+  上流 #39574 (12-08 追従で入ってきた) は forceDecel のときだけ巡航の下限を -1.2 に戻した。GS は 09-06 (PLN-5) から forceDecel も
+  浅いままで走っていて、user は「lagging が起きるとブレーキが掛かる」のを嫌って前のままを選んだ。
+  下限を通す形 (a_cruise_min -> a_min) は上流と同じにしてあるので、追従で値だけ -1.2 に戻ると気付けるようにここで見る。
+  ⚠ 居眠りで止めに行く減速も浅いまま。居眠りのときだけ深くする案 (softDisabling でない forceDecel を見分ける) は planner のコメント。
   """
   ns = _load_cruise_law()
-  assert ns['A_FORCE_DECEL_MIN'] == -1.2
+  assert ns['A_FORCE_DECEL_MIN'] == ns['A_CRUISE_MIN'] == -0.3, \
+    'forceDecel の下限が巡航と違う = 警告で降りる途中に強く減速する (上流は -1.2。替えるなら user に確認)'
   tgt, law = ns['get_cruise_target'], ns['get_cruise_accel']
-  assert tgt(0.0, 20.0, a_min=ns['A_FORCE_DECEL_MIN']) == -1.2, 'forceDecel の下限が目標に届いていない'
-  # カーブ減速の床 (-0.3) が forceDecel の深さを浅くしない
-  assert tgt(0.0, 20.0, curve_offset=-0.5, a_min=ns['A_FORCE_DECEL_MIN']) == -1.2
-  # ジャーク制限つきで 2 秒以内に -1.2 へ (72km/h では 0.93 m/s^3)
+  # 設定速度 0 で止めに行く目標も、2 秒たった巡航候補も -0.3
+  assert tgt(0.0, 20.0, a_min=ns['A_FORCE_DECEL_MIN']) == -0.3
   a = 0.0
   for _ in range(40):
     a = law(0.0, 20.0, a, a, 0.05, a_min=ns['A_FORCE_DECEL_MIN'])
-  assert abs(a - -1.2) < 1e-6, f'forceDecel の減速が 2 秒たっても {a:.2f}'
+  assert abs(a - -0.3) < 1e-6, f'forceDecel の減速が 2 秒で {a:.2f}'
+  # 下限を渡す仕組みそのものは生きている (上流どおりの値を渡せば深くなり、カーブ減速の床 -0.3 が浅くしない)
+  assert tgt(0.0, 20.0, a_min=-1.2) == -1.2 and tgt(0.0, 20.0, curve_offset=-0.5, a_min=-1.2) == -1.2
   src = _read(LONG_PLANNER_PY)
   assert re.search(r"a_cruise_min = A_CRUISE_MIN\n\s+if sm\['controlsState'\]\.forceDecel:\n\s+v_cruise = 0\.0\n\s+a_cruise_min = A_FORCE_DECEL_MIN\n", src), \
-    'forceDecel のときだけ下限を替える形でない (ふだんの巡航まで -1.2 になると、設定速度を下げただけでブレーキを踏む = PLN-5)'
+    'forceDecel のときだけ下限を替える上流の形でない (ふだんの巡航に A_FORCE_DECEL_MIN が掛かると、値を替えたとき設定速度を下げただけで深く減速する)'
 
 
 def test_pln12_shallow_decel_not_deepened_by_compensation():

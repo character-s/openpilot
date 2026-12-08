@@ -38,7 +38,13 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 #   目標 aTarget で測っていたための誤り (GS の carcontroller は目標と実測の差を PID で足すので、指令は目標より深くなる)。
 #   carcontroller 側の GS_SHALLOW_DECEL_FLOOR と同じ値にしておく (浅い要求を補正でこれより深くしない)
 A_CRUISE_MIN = -0.3
-A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
+# 上流 #39574 (12-05) は、ドライバーが反応しない / 警告で op が降りる途中 (controlsState.forceDecel) の巡航の下限だけ -1.2 に戻した。
+# GS は入れない (user 12-08「まえのまま」): その減速も 09-06 からと同じ A_CRUISE_MIN まで。
+# ⚠ ドライバーモニタの無反応で止めに行く減速も浅いまま (上流の実測: 下限 -0.5 で 13 m/s からの停止距離が 77m -> 171m)。
+#   居眠りのときだけ深くするなら、forceDecel のうち sm['selfdriveState'].state が softDisabling でないものを見分けて -1.2 を渡す
+#   (システムエラーは softDisabling、ドライバーモニタの無反応は noResponseForceDecel で立つ)。
+#   下限を通す形 (a_cruise_min / a_min) は上流と同じにしてあるので、上流どおりにするならこの値を -1.2 にするだけ
+A_FORCE_DECEL_MIN = A_CRUISE_MIN
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 # PLN-1_8 (2026-08-29): e2e の action ヘッドは -2.7 付近で飽和する。route 016 の信号停止では
 # 同じモデルの経路 (modelV2.acceleration) が -3.3 を描いているのに action は -2.67 止まりで、
@@ -129,7 +135,7 @@ def get_max_accel(v_ego, personality=log.LongitudinalPersonality.standard):
 
 def get_cruise_target(v_cruise, v_ego, personality=log.LongitudinalPersonality.standard, curvature=0.0, curve_offset=0.0,
                       a_min=A_CRUISE_MIN):
-  """巡航候補の目標 (ジャーク制限の前)。a_min は上流 #39574: ドライバーが反応しないとき (forceDecel) だけ A_FORCE_DECEL_MIN"""
+  """巡航候補の目標 (ジャーク制限の前)。a_min は上流 #39574 の形 (forceDecel のとき A_FORCE_DECEL_MIN。GS では A_CRUISE_MIN と同じ値)"""
   max_accel = get_max_accel(v_ego, personality)
   # カーブ中は総加速度 (前後 + 横) で抑える。横加速度は controlsState.curvature (舵角からオフセット補正済み) から
   a_total_max = np.interp(v_ego, _A_TOTAL_MAX_BP, _A_TOTAL_MAX_V)
