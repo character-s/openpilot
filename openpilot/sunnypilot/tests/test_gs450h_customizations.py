@@ -1424,8 +1424,8 @@ def test_selfdrived_localization_debounce_survives():
   """
   ns = _load_alert_debounce()
   window = ns['LOCALIZATION_DEBOUNCE_FRAMES']
-  # ⚠ 定義は `int(0.6 / DT_CTRL)`。100Hz では浮動小数の丸めで 59 になる (0.59 秒)
-  assert window in (59, 60), \
+  # 定義は `int(0.6 / DT_CTRL)` = 100Hz で 60 フレーム (c4 の実値も 60)
+  assert window == 60, \
     f'デバウンス窓が {window} フレーム = 0.6 秒でなくなっている (実測の最長 0.47s = extrinsicsCalibration 巻き込み分を割れなくなる)'
 
   # 窓までは黙り、窓を超えたフレームで上がり、NG が続く間は上がったまま
