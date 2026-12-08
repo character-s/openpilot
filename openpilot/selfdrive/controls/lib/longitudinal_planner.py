@@ -293,13 +293,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_should_stop_e2e = False
       output_a_target_e2e = max(output_a_target_e2e, output_a_target_mpc)
 
+    # PLN-9 の門 (下の e2e_wants_decel) には、PLN-11c で -0.3 に揃える前の値を渡す (12-09、user 判断「直して配る」)。
+    # ⚠ 揃えた後の値で見ると -0.3 ちょうどになり、門の「-0.3 より深いか」が成り立たない。計画速度が 0.85 倍を下回らない軽い減速では
+    #   e2e が候補に入らず、-0.3 で減速するつもりが巡航候補のまま (設定速度へ加速) になっていた
+    e2e_before_floor = output_a_target_e2e
     # PLN-11c: lead なしで止まるつもりのない e2e 減速は A_CRUISE_MIN (-0.3、制動灯側に入りにくい深さ) まで
     if (not sm['radarState'].leadOne.present and not output_should_stop_e2e and output_a_target_e2e > E2E_ACCEL_PATH_GATE
             and len(plan_v) and float(np.min(np.array(plan_v))) > E2E_STOP_PLAN_V):
       output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)
 
     # PLN-9: e2e は減速・停止したい場面だけ min の候補にする (上流は常に候補)。判定は boost を足す前のモデルの値で
-    if e2e_wants_decel(v_ego, output_a_target_e2e, output_should_stop_e2e, sm['modelV2'].velocity.x):
+    if e2e_wants_decel(v_ego, e2e_before_floor, output_should_stop_e2e, sm['modelV2'].velocity.x):
       self.e2e_gate_timer = E2E_GATE_HOLD
     else:
       self.e2e_gate_timer = max(self.e2e_gate_timer - self.dt, 0.0)

@@ -833,9 +833,17 @@ def test_pln11_launch_and_nolead_decel():
   assert 0.0 < _literal(LONG_PLANNER_PY, 'E2E_LOW_GO_MARGIN') <= 0.5
   assert 'output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)' in src, 'PLN-11c: lead なしの e2e 減速が A_CRUISE_MIN で止まらない'
   assert 0.0 < _literal(LONG_PLANNER_PY, 'E2E_STOP_PLAN_V') <= 2.0
-  # c は PLN-10 の後 (発進の下限を上書きしない)、PLN-9 の門の前 (門は A_CRUISE_MIN に揃えた値で判定)
+  # c は PLN-10 の後 (発進の下限を上書きしない)、PLN-9 の門の前
   assert src.index('output_a_target_e2e = max(output_a_target_e2e, PLAN_GO_ACCEL)') < \
          src.index('output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)') < src.index('if e2e_wants_decel(')
+  # 12-09 (user 判断「直して配る」): 門には -0.3 に揃える前の値を渡す。
+  # c を入れたとき (964e44d41c) の床は -0.5 で、門の「-0.3 より深いか」を通っていた。同じ日の PLN-12 (0b98dad560) で床を -0.3 に
+  # 下げて門と同じ値になり、計画速度が 0.85 倍を下回らない軽い減速では e2e が候補に入らなくなっていた
+  # (= -0.3 で減速するつもりが、巡航候補のまま設定速度へ加速する)。⚠ 床か門の値を動かすときは、この 2 つの関係を見直すこと
+  assert src.index('e2e_before_floor = output_a_target_e2e\n') < src.index('output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)'), \
+    '門に渡す値を、-0.3 に揃えた後で取っている'
+  assert 'if e2e_wants_decel(v_ego, e2e_before_floor, output_should_stop_e2e,' in src, \
+    'PLN-9 の門が -0.3 に揃えた後の値を見ている = lead なしの軽い減速で e2e が候補に入らない'
 
 
 def test_pln14_stop_plans_from_real_speed():
@@ -2088,6 +2096,8 @@ def test_pln9_e2e_candidate_gate_behaves():
   # 止まれと、はっきりした減速 (-0.3 より深い) は速度によらず入れる
   assert gate(20.0, 0.5, True, flat(20.0)), '止まれが立っているのに e2e が候補に入らない (停止に必須)'
   assert gate(20.0, -0.4, False, flat(20.0)), 'モデルが -0.4 で減速したいのに e2e が候補に入らない'
+  # 床 (A_CRUISE_MIN = -0.3) に揃えた値は「-0.3 より深い」に入らない。planner が門に揃える前の値を渡すのはこのため (12-09)
+  assert not gate(20.0, -0.3, False, flat(20.0)) and gate(20.0, -0.31, False, flat(20.0)), '門の境目が -0.3 でなくなった'
   # 巡航中: 計画速度が約 4 秒先までに 0.85 倍を下回る = 減速するつもり。変わらなければ入れない (加速は巡航候補で決める)
   assert not gate(15.0, 0.2, False, flat(15.0)), '減速するつもりのない場面で e2e が候補に入った = lead なしの加速がモデル任せに戻る'
   assert gate(15.0, 0.2, False, [15.0 - 0.2 * i for i in range(33)]), '計画が 4 秒先で 0.73 倍まで落ちるのに e2e が入らない'
