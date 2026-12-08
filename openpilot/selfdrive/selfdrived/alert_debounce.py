@@ -1,7 +1,7 @@
 """GS450h: selfdrived の警告の窓と判定 (一過性の入力落ちで「TAKE CONTROL IMMEDIATELY」を鳴らさない)。
 
-selfdrived.py から使う定数と純関数だけを置く。12-06 までは selfdrived.py の先頭に書いていて、追従のたびに衝突していた。
-状態 (連続フレーム数のカウンタ) は SelfdriveD が持つ。
+selfdrived.py から使う定数・純関数・小さなカウンタを置く。12-06 までは selfdrived.py の先頭に書いていて、追従のたびに衝突していた。
+commIssue の連続フレーム数は SelfdriveD が持ち (comm_issue_event に渡す)、localization の 3 つは LocalizationDebounce が持つ。
 """
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
@@ -27,6 +27,20 @@ BIG_MODEL_WARMUP = 5.
 # 一方 **本物の「入力が無い」状態は起動直後に 0.5 秒以上続く**ので、この窓で分離できる。
 # ⚠ soft disable 自体が 3 秒のカウントダウンを持つため、0.6 秒の遅延は安全側を実質損なわない。
 LOCALIZATION_DEBOUNCE_FRAMES = int(0.6 / DT_CTRL)
+
+
+class LocalizationDebounce:
+  """GS450h PLN-7: NG が LOCALIZATION_DEBOUNCE_FRAMES を超えて続いたときだけ True を返す (一過性の NG は数えるだけ)。
+  selfdrived は上流の条件式をそのまま over() に渡す。連続フレーム数は name ごとに持つ (12-09 に selfdrived.py から出した)。"""
+  def __init__(self):
+    self.frames = {}
+
+  def over(self, name: str, bad: bool) -> bool:
+    self.frames[name] = self.frames.get(name, 0) + 1 if bad else 0
+    return self.frames[name] > LOCALIZATION_DEBOUNCE_FRAMES
+
+  def reset(self):
+    self.frames.clear()
 
 # GS450h PLN-15: 1 フレーム欠けの波及で valid だけ落ちるサービス。commIssue の debounce はこの集合に限る
 # (cameraOdometry → calibrationd → lagd → torqued と、locationd / paramsd / dmonitoringd)。

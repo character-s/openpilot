@@ -35,6 +35,7 @@ INTERFACE_PY = 'opendbc_repo/opendbc/car/toyota/interface.py'
 SAFETY_H = 'opendbc_repo/opendbc/safety/modes/toyota.h'
 CARCONTROLLER_PY = 'opendbc_repo/opendbc/car/toyota/carcontroller.py'
 LONGCONTROL_PY = 'openpilot/selfdrive/controls/lib/longcontrol.py'
+RESUME_GATE_PY = 'openpilot/selfdrive/controls/lib/resume_gate.py'  # 12-09: 発進の門 (PLN-3) を longcontrol.py から出した
 DRIVE_HELPERS_PY = 'openpilot/selfdrive/controls/lib/drive_helpers.py'
 LONG_MPC_PY = 'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py'
 CEREAL_LOG_CAPNP = 'openpilot/cereal/log.capnp'
@@ -321,14 +322,200 @@ def test_sdsu_engage_cancel_suppression_survives():
 # 2) 縦制御
 # ===========================================================================
 
+def _scalar_np():
+  """numpy の代わり (この CI は pytest しか入れない)。抜き出した関数が呼ぶスカラーの演算だけを、同じ結果になるように返す。"""
+  import math
+  import types
+
+  def interp(x, xp, fp):
+    if x <= xp[0]:
+      return fp[0]
+    for i in range(1, len(xp)):
+      if x <= xp[i]:
+        return fp[i - 1] + (fp[i] - fp[i - 1]) * (x - xp[i - 1]) / (xp[i] - xp[i - 1])
+    return fp[-1]
+
+  return types.SimpleNamespace(interp=interp, clip=lambda x, lo, hi: min(max(x, lo), hi), sqrt=math.sqrt,
+                               min=min, array=list, inf=math.inf)
+
+
+def _fake_log():
+  """cereal の log の代わり (personality の enum だけ)。"""
+  import types
+  return types.SimpleNamespace(LongitudinalPersonality=types.SimpleNamespace(aggressive=0, standard=1, relaxed=2, moreAggressive=3))
+
+
+def _exec_parts(rel: str, want: set[str], ns: dict) -> dict:
+  """rel を import せず (PC と CI には cereal / capnp / acados が無い)、モジュール直下の関数・クラス・定数のうち want だけを
+  取り出して ns の上で実行する。足りない依存 (np や log) は ns に代わりを入れて渡す。"""
+  tree = ast.parse(_read(rel))
+  nodes, found = [], set()
+  for n in tree.body:
+    names = {n.name} if isinstance(n, ast.FunctionDef | ast.ClassDef) else set(_name_targets(n))
+    if names & want:
+      nodes.append(n)
+      found |= names
+  assert want <= found, f'{rel} のモジュール直下に無い: {sorted(want - found)}'
+  exec(compile(ast.Module(body=nodes, type_ignores=[]), rel, 'exec'), ns)
+  return ns
+
+
+def _resume_gate():
+  """resume_gate.py は標準ライブラリだけで書いてある (openpilot を import しない) ので、そのまま読み込んで動かす。"""
+  import importlib.util
+  spec = importlib.util.spec_from_file_location('gs_resume_gate', REPO_ROOT / RESUME_GATE_PY)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+class _GateParams:
+  """発進の門が読む Params の代わり (走っているモデル = ChestnutActive だけ)。"""
+  def __init__(self, big=False):
+    self.big = big
+    self.reads = 0
+
+  def get_bool(self, key):
+    assert key == 'ChestnutActive', f'発進の門が読む Params が変わった: {key}'
+    self.reads += 1
+    return self.big
+
+
+def _stopped_gate(mod, big, has_lead=False, stop_s=2.0):
+  """止まれを stop_s 秒流した (= 停止保持中の) 門を返す。100Hz、vEgoStarting 0.25 (GS の値)。"""
+  params = _GateParams(big)
+  gate = mod.ResumeGate(0.01, 0.25, params)
+  for _ in range(round(stop_s * 100)):
+    assert not gate.update(True, has_lead, 0.0), '止まれの間に門が開いた'
+  return gate, params
+
+
+def _frames_to_go(mod, big, has_lead, max_s=10.0):
+  """停止保持から止まれを下ろし、門が開くまでのフレーム数 (100Hz)。開かなければ None。"""
+  gate, _ = _stopped_gate(mod, big, has_lead)
+  for i in range(round(max_s * 100)):
+    if gate.update(False, has_lead, 0.0):
+      return i + 1
+  return None
+
+
+def _load_longcontrol():
+  """longcontrol.py を import せず (capnp / Params が無い) LongControl と状態遷移だけを取り出す。発進の門は resume_gate.py の実物、
+  PID は feedforward をそのまま返す代役 (stopping と門の確認には要らない)。"""
+  import types
+
+  class Pid:
+    def __init__(self, *args, **kwargs):
+      self.neg_limit = self.pos_limit = 0.0
+
+    def reset(self):
+      pass
+
+    def update(self, error, speed=0.0, feedforward=0.0):
+      return feedforward
+
+  ns = {'np': _scalar_np(), 'DT_CTRL': 0.01, 'PIDController': Pid, 'Params': _GateParams,
+        'LongCtrlState': types.SimpleNamespace(off='off', pid='pid', stopping='stopping', starting='starting'),
+        'ResumeGate': _resume_gate().ResumeGate}
+  return _exec_parts(LONGCONTROL_PY, {'long_control_state_trans', 'LongControl'}, ns)
+
+
+def _long_control(ns, big=True):
+  """GS の値 (stopAccel -2.0、vEgoStarting 0.25) で LongControl を作る。big = 走っているモデル (ChestnutActive)。"""
+  import types
+  cp = types.SimpleNamespace(longitudinalTuning=types.SimpleNamespace(kiBP=[0.], kiV=[0.]), stopAccel=-2.0,
+                             deprecated=types.SimpleNamespace(vEgoStarting=0.25))
+  return ns['LongControl'](cp, types.SimpleNamespace(enableGasInterceptor=False), params=_GateParams(big))
+
+
+def _car_state(v=0.0, standstill=True, brake=False):
+  import types
+  return types.SimpleNamespace(vEgo=v, aEgo=0.0, brakePressed=brake, standstill=standstill,
+                               cruiseState=types.SimpleNamespace(standstill=False))
+
+
 def test_pln3_auto_resume_survives():
-  """PLN-3: 先頭停止からの自動発進。⚠ big model 限定なのが仕様 (small では None = 無効)。"""
-  assert _literal(LONGCONTROL_PY, 'PLN3_GO_SUSTAIN_LEAD') == 0.5
-  assert _literal(LONGCONTROL_PY, 'PLN3_LEAD_SUSTAIN') == 1.0
-  assert _literal(LONGCONTROL_PY, 'PLN3_GO_SUSTAIN_NOLEAD') is None, \
+  """PLN-3: 先頭停止からの自動発進。⚠ big model 限定なのが仕様 (small では None = 無効)。
+
+  12-09: 判定は resume_gate.py (ResumeGate) へ出した。longcontrol.py は門を作って毎フレーム呼ぶだけ。
+  """
+  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_LEAD') == 0.5
+  assert _literal(RESUME_GATE_PY, 'PLN3_LEAD_SUSTAIN') == 1.0
+  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD') is None, \
     'small model で自動発進が有効になっている。big 限定が仕様'
-  assert _literal(LONGCONTROL_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') == 1.5, \
+  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') == 1.5, \
     '青発進 sustain が 1.5s から変わっている (08-26 に 2.0 -> 1.5)'
+  # 上流ファイル側の形 (追従で落ちやすい所): 門を作る・毎フレーム呼ぶ・stopping から出る条件に入れる・hasLead を渡す
+  src = _read(LONGCONTROL_PY)
+  assert 'self.resume_gate = ResumeGate(DT_CTRL, CP.deprecated.vEgoStarting, params or Params())' in src, \
+    'LongControl が発進の門を作っていない (周期・vEgoStarting・Params の渡し方が変わった)'
+  assert 'resume_ok = self.resume_gate.update(should_stop, has_lead, CS.vEgo)' in src, 'longcontrol が発進の門を毎フレーム呼んでいない'
+  assert 'if starting_condition and resume_ok:' in src, \
+    'stopping から pid へ出る条件に門が入っていない = 止まれが 1 フレーム下りただけで発進する'
+  assert 'resume_ok=resume_ok)' in src, '状態遷移に門の結果を渡していない'
+  assert 'has_lead=long_plan.hasLead' in _read('openpilot/selfdrive/controls/controlsd.py'), \
+    'controlsd が hasLead を longcontrol に渡していない = 前車ありの発進まで前車なしの窓 (1.5s / 無効) になる'
+
+
+def test_pln3_resume_gate_waits_for_sustained_go():
+  """PLN-3 の挙動: 止まれが下りた状態が続いて初めて門が開く。窓は前車の有無と走っているモデルで決まる。"""
+  mod = _resume_gate()
+  for big in (False, True):
+    n = _frames_to_go(mod, big, has_lead=True)
+    assert n is not None and 49 <= n <= 51, f'前車ありの発進が {n} フレーム (0.5 秒 = 50 のはず。big={big})'
+  n = _frames_to_go(mod, True, has_lead=False)
+  assert n is not None and 149 <= n <= 151, f'前車なし・big の発進が {n} フレーム (1.5 秒 = 150 のはず)'
+  assert _frames_to_go(mod, False, has_lead=False) is None, 'small model が前車なしで自動発進した (big 限定が仕様)'
+
+
+def test_pln3_resume_gate_restarts_when_go_flickers():
+  """止まれが 1 フレームでも戻ったら数え直す。実走で見た「途中で止まれに戻った GO」の最長は 1.35 秒 = 何度来ても出ない。"""
+  mod = _resume_gate()
+  gate, _ = _stopped_gate(mod, big=True)
+  for _ in range(5):
+    outs = [gate.update(False, False, 0.0) for _ in range(135)]
+    assert not any(outs), '1.35 秒の GO で門が開いた (前車なし 1.5 秒の窓が効いていない)'
+    assert not gate.update(True, False, 0.0)
+
+
+def test_pln3_resume_gate_ignores_brief_lead():
+  """hasLead が 1 秒続くまでは前車ありの短い窓 (0.5 秒) を使わない (一瞬だけ現れる幽霊 lead で出ない)。"""
+  mod = _resume_gate()
+  gate, _ = _stopped_gate(mod, big=False)   # small・前車なし = 自動発進しない状態
+  outs = [gate.update(False, True, 0.0) for _ in range(90)]
+  assert not any(outs), '0.9 秒しか続いていない lead で門が開いた'
+  outs = [gate.update(False, True, 0.0) for _ in range(15)]
+  assert any(outs), 'lead が 1 秒続いても前車ありの窓に切り替わらない'
+  gate.update(False, False, 0.0)            # lead が 1 フレーム消えたら数え直し
+  outs = [gate.update(False, True, 0.0) for _ in range(90)]
+  assert not any(outs), 'lead が途切れたのに持続を数え直していない'
+
+
+def test_pln3_resume_gate_follows_the_running_model():
+  """走っているモデルは起動時でなく走行中の ChestnutActive (1Hz) で決める。
+
+  ⚠ big のロードは約 80 秒かかるので走行中に立つ。eGPU が落ちれば modeld は small に戻る (ChestnutActive も下りる)。
+  """
+  mod = _resume_gate()
+  gate, params = _stopped_gate(mod, big=False)
+  outs = [gate.update(False, False, 0.0) for _ in range(300)]
+  assert not any(outs), 'small のうちに前車なしで門が開いた'
+  params.big = True    # big がロードできた
+  outs = [gate.update(False, False, 0.0) for _ in range(101)]
+  assert any(outs), 'big に替わって 1 秒たっても門が開かない (ChestnutActive を走行中に読み直していない)'
+  params.big = False   # eGPU が落ちて small に戻った
+  outs = [gate.update(False, False, 0.0) for _ in range(101)]
+  assert not outs[-1], 'small に戻って 1 秒たっても門が開いたまま'
+  assert 5 <= params.reads <= 8, f'ChestnutActive を 7 秒で {params.reads} 回読んだ (1Hz のはず。100Hz の制御ループで毎フレーム読まない)'
+
+
+def test_pln3_resume_gate_lets_a_moving_car_go():
+  """例外: もう動いている (ドライバーがアクセルで出た) ときは、止まれが下りていれば窓を待たない。通さないと stopping がブレーキを引きずる。"""
+  mod = _resume_gate()
+  gate, _ = _stopped_gate(mod, big=False)   # small・前車なし = 窓では決して開かない状態
+  assert gate.update(False, False, 0.5), '動いているのに門が閉じたまま'
+  assert not gate.update(True, False, 0.5), '止まれが立っているのに門が開いた'
+  assert not gate.update(False, False, 0.25), 'vEgoStarting ちょうどで開いた (超えたときだけ)'
 
 
 def test_low_speed_override_skips_track_slower_than_lead():
@@ -415,12 +602,11 @@ def test_pln1_5_stop_threshold_survives():
 
   ⚠ ここが 0.3 に戻ると停止が手前で緩み、**停止線を越えてから止まる**ようになる。
   """
-  src = _read(DRIVE_HELPERS_PY)
-  m = re.search(r'def should_stop\(.*?\n(.*?)(?=\ndef |\Z)', src, re.DOTALL)
-  assert m, 'drive_helpers.py に should_stop が無い'
-  body = m.group(1)
-  assert re.search(r'\b0\.4\b', body), 'should_stop の停止閾値 0.4 が落ちている (PLN-1_5)'
-  assert 'PLN-1_5' in src, 'PLN-1_5 の由来コメントが消えている (なぜ 0.4 なのかが失われる)'
+  should_stop = _exec_parts(DRIVE_HELPERS_PY, {'should_stop'}, {})['should_stop']
+  assert should_stop(0.35, 0.0), '0.35 m/s で止まれにならない = 停止閾値が上流の 0.3 に戻った (PLN-1_5 は 0.4)'
+  assert not should_stop(0.45, 0.0), '0.45 m/s で止まれになる = 停止閾値が 0.4 より上がった'
+  assert not should_stop(0.35, 0.2), '加速を求めているのに止まれになる'
+  assert 'PLN-1_5' in _read(DRIVE_HELPERS_PY), 'PLN-1_5 の由来コメントが消えている (なぜ 0.4 なのかが失われる)'
 
 
 def test_stopping_ramp_rates_survive():
@@ -431,13 +617,39 @@ def test_stopping_ramp_rates_survive():
   ⚠ 走行中側を下げると停止直前の詰めが遅くなり「じりじり」が伸びる。2026-09-04 の実測
   (2.3h / 41 停止) では 0.2 のとき突入 accel -0.15 の場面で 1.75s / 48cm かかっていた。
   """
-  src = _read(LONGCONTROL_PY)
-  m = re.search(r'decel_rate\s*=\s*([0-9.]+)\s+if\s+CS\.standstill\s+else\s+([0-9.]+)', src)
+  lc = _long_control(_load_longcontrol())
+  limits = (-3.5, 2.0)
   # 10-19: 走行中は 1.0 -> 0.3。モデルが手前で十分な距離を取るようになったので、停止距離を稼ぐ 1.0 は不要
   # (止まる瞬間の指令が -0.96 まで深まるのがカックンの正体)。7 route / 54 停止で中央値 +3cm / +0.2s
-  assert m, 'longcontrol.py の stopping ランプが「standstill なら 5.0 / それ以外 X」の形でない'
-  assert float(m.group(1)) == 5.0, f'standstill のホールド詰めが {m.group(1)} (GS は 5.0)'
-  assert float(m.group(2)) == 0.3, f'走行中の詰めが {m.group(2)} (10-19 から 0.3)'
+  out = [lc.update(True, _car_state(1.0, standstill=False), 0.0, True, limits) for _ in range(100)]
+  assert lc.long_control_state == 'stopping'
+  assert abs(out[-1] - -0.3) < 0.01, f'走行中に止まれが立って 1 秒後の指令が {out[-1]:.2f} (10-19 から 0.3 m/s^2/s で深める)'
+  # 止まったら 5.0 m/s^2/s で保持力 (stopAccel -2.0) まで詰め、そこで止まる
+  out = [lc.update(True, _car_state(0.0), 0.0, True, limits) for _ in range(60)]
+  assert out[9] < -0.75, f'停止して 0.1 秒後の指令が {out[9]:.2f} = 保持力が育つのが遅い (GS は 5.0 m/s^2/s。上流の 1.0 だとクリープで動く)'
+  assert -2.06 <= out[-1] <= -2.0, f'保持力が {out[-1]:.2f} で止まった (stopAccel -2.0 のはず)'
+
+
+def test_longcontrol_holds_stopping_until_the_resume_gate_opens():
+  """longcontrol を通して見る: 止まれが下りても、発進の門 (PLN-3) が開くまでは stopping のまま保持力を保つ。"""
+  limits = (-3.5, 2.0)
+
+  def frames_to_pid(big, brake=False, n=400):
+    lc = _long_control(_load_longcontrol(), big)
+    for _ in range(200):
+      lc.update(True, _car_state(), 0.0, True, limits)
+    assert lc.long_control_state == 'stopping'
+    for i in range(n):
+      out = lc.update(True, _car_state(brake=brake), 0.5, False, limits)
+      if lc.long_control_state == 'pid':
+        return i + 1
+      assert out <= -2.0, f'門が開く前に保持力が抜けた ({out:.2f})'
+    return None
+
+  n = frames_to_pid(big=True)
+  assert n is not None and 149 <= n <= 151, f'前車なし・big の発進が {n} フレーム (1.5 秒 = 150 のはず)'
+  assert frames_to_pid(big=False) is None, 'small model が前車なしで stopping を抜けた'
+  assert frames_to_pid(big=True, brake=True) is None, 'ブレーキを踏んでいるのに stopping を抜けた (上流の条件が落ちた)'
 
 
 def test_stop_distance_matches_compiled_cost():
@@ -569,7 +781,8 @@ def test_pln9_e2e_only_caps_when_decelerating():
   assert "'vehicleParameters'" in _read('openpilot/selfdrive/controls/plannerd.py'), \
     'plannerd が vehicleParameters を購読していない = roll を読めず plannerd が落ちる'
   # 12-04 追従: 上流の加速ブーストは、モデルが止まれ (action.shouldStop) と言っている間は乗せない (旧 sunnypilot ブーストと同じ
-  # 条件)。PLN-10 がモデルの止まれを外して出るときは、これで PLAN_GO_ACCEL の 0.5 のままになる (乗せると 0.9)。
+  # 条件)。PLN-10 がモデルの止まれを外して出るとき、e2e 候補はこれで PLAN_GO_ACCEL の 0.5 のままになる (乗せると 0.9)。
+  # ⚠ 指令が 0.5 で走り続けるわけではない: 計画が加速を描けば PLN-11b で e2e が候補から外れ、巡航候補に移る。
   # 非有限は捨てて作り直す: 上流のフィルタは NaN を 1 枚食うと e2e 候補が min から外れたまま、+inf だとブースト最大のまま固着する。
   # +inf は戻り値が有限なので、フィルタの中身も見ること
   boost = (r'if not np\.all\(np\.isfinite\(\[boosted_a_target_e2e, self\.accel_boost\.plan_ahead_filter\.x, ' +
@@ -600,7 +813,7 @@ def test_pln10_plan_go_survives():
     'PLN-10 の「一度止まってから」の門 (standstill で立て、PLAN_GO_MAX_V で下ろす) が崩れた'
   assert re.search(r'if \(self\.plan_go_armed and v_ego < PLAN_GO_MAX_V', src), 'PLN-10 の発火条件が停止の門を見ていない'
   assert 'self.plan_go_armed = False  #' in src, '__init__ で門を初期化していない'
-  assert _literal(LONGCONTROL_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') >= 1.5, \
+  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') >= 1.5, \
     'PLN-10 の持続確認は PLN-3 の lead なし sustain に依存している (下げると赤での誤発進が増える)'
 
 
@@ -929,6 +1142,7 @@ GS_TOUCHED_FILES = [
   # 12-06: selfdrive/modeld/helpers.py は外した。eGPU の復帰 (reset_chestnut ほか) を chestnut_recover.py へ出し、上流と同一に戻した
   CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, CHESTNUT_RECOVER_PY, ALERT_DEBOUNCE_PY,
   'openpilot/selfdrive/controls/lib/lead_creep.py',  # 12-07 PLN-17: 止まった列で前車に付いていく (GS 専用の新規ファイル)
+  RESUME_GATE_PY,  # 12-09 PLN-3: 発進の門 (longcontrol.py から出した GS 専用の新規ファイル)
   PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
@@ -1198,38 +1412,68 @@ def test_selfdrived_localization_debounce_survives():
   復帰するため実際の解除には至らない = 音と表示だけの偽アラート (実測 7h で 6 件)。
   ⇒ GS は **窓を超えて続いたときだけ**イベントを上げる。本物 (起動直後の 0.5s 以上) は素通しする。
   根拠と実測 = archive/probes/_alert_sound_trace.py / _locationd_invalid_window.py
+  12-09: 連続フレーム数は alert_debounce.py の LocalizationDebounce が持つ。selfdrived.py は上流の条件式を over() で包むだけ。
   """
+  ns = _load_alert_debounce()
+  window = ns['LOCALIZATION_DEBOUNCE_FRAMES']
+  # ⚠ 定義は `int(0.6 / DT_CTRL)`。100Hz では浮動小数の丸めで 59 になる (0.59 秒)
+  assert window in (59, 60), \
+    f'デバウンス窓が {window} フレーム = 0.6 秒でなくなっている (実測の最長 0.47s = extrinsicsCalibration 巻き込み分を割れなくなる)'
+
+  # 窓までは黙り、窓を超えたフレームで上がり、NG が続く間は上がったまま
+  d = ns['LocalizationDebounce']()
+  outs = [d.over('locationd', True) for _ in range(window + 5)]
+  assert not any(outs[:window]) and all(outs[window:]), '「窓ちょうどまで黙り、超えたら上がる」になっていない'
+  # 一過性 (実測の最長 0.47 秒) は何度来ても上がらない = NG が途切れたら数え直す
+  d = ns['LocalizationDebounce']()
+  for _ in range(20):
+    outs = [d.over('locationd', True) for _ in range(47)]
+    assert not any(outs), '0.47 秒の一過性 NG で上がった (偽アラートが戻る)'
+    assert not d.over('locationd', False)
+  # 3 つのイベントは別々に数える
+  d = ns['LocalizationDebounce']()
+  for _ in range(window + 1):
+    d.over('posenet', True)
+  assert not d.over('paramsd', True), '別のイベントと連続フレーム数を共有している'
+  assert d.over('posenet', True)
+  # ⚠ 免除 (big_model_settling) 中に戻さないと、免除が明けた瞬間に溜まった分で即発火して意味が無くなる
+  d.reset()
+  assert not d.over('posenet', True), 'reset() で連続フレーム数が戻っていない'
+  # 12-09 まで selfdrived.py に直接書いていた数え方 (NG なら +1、そうでなければ 0、窓を超えたら上げる) と、乱れた入力でも同じ答えになる
+  import random
+  rng = random.Random(7)
+  d, count, fired = ns['LocalizationDebounce'](), 0, 0
+  for _ in range(20000):
+    bad = rng.random() < 0.985   # 窓 (59 フレーム) を超える連続が何度も出る割合
+    count = count + 1 if bad else 0
+    fired += count > window
+    assert d.over('locationd', bad) == (count > window), '連続フレーム数の数え方が変わった'
+  assert fired > 100, 'この入力では窓を超える場面が出ていない = 数え方を試せていない'
+
+  # selfdrived.py 側の形: 3 つとも上流の条件 (一度も受信していないメッセージは seen で守る) を over() で包み、免除中は戻す
   src = _read(SELFDRIVED_PY)
-  # ⚠ 定義が `int(0.6 / DT_CTRL)` = 式なので `_literal` は使えない (ast.literal_eval が落ちる)。式の形で見る。
-  assert re.search(r'LOCALIZATION_DEBOUNCE_FRAMES\s*=\s*int\(0\.6 / DT_CTRL\)', _read(ALERT_DEBOUNCE_PY)), \
-    'デバウンス窓が 0.6 秒でなくなっている (実測の最長 0.47s = extrinsicsCalibration 巻き込み分を割れなくなる)'
-
-  for name, ev in (('posenet_invalid_frames', 'posenetInvalid'),
-                   ('locationd_invalid_frames', 'locationdTemporaryError'),
-                   ('paramsd_invalid_frames', 'paramsdTemporaryError')):
-    assert re.search(rf'if self\.{name} > LOCALIZATION_DEBOUNCE_FRAMES:\s*\n\s*self\.events\.add\(EventName\.{ev}\)', src), \
+  seen_dm = r"self\.sm\.seen\['deviceMotion'\] and not self\.sm\['deviceMotion'\]"
+  for name, cond, ev in (('posenet', seen_dm + r'\.posenetOK', 'posenetInvalid'),
+                         ('locationd', seen_dm + r'\.inputsOK', 'locationdTemporaryError'),
+                         ('paramsd', r"self\.sm\.seen\['vehicleParameters'\] and not self\.sm\['vehicleParameters'\]\.valid and[^:]*",
+                          'paramsdTemporaryError')):
+    assert re.search(rf"if self\.loc_debounce\.over\('{name}', {cond}\):\s*\n\s*self\.events\.add\(EventName\.{ev}\)", src), \
       f'{ev} が窓を通さず即上がる形に戻っている (upstream の素の if に戻った疑い)'
-    assert re.search(rf'self\.{name} = 0\b', src), f'{name} のリセットが無い'
-
-  # ⚠ 設計意図: 免除 (big_model_settling) 中にカウンタを戻さないと、免除が明けた瞬間に
-  #   溜まったカウンタで即発火して意味が無くなる。else 節でのリセットが要る。
-  reset_block = (r'else:\s*\n(?:\s*#.*\n)*' +
-                 r'\s*self\.posenet_invalid_frames = 0\s*\n' +
-                 r'\s*self\.locationd_invalid_frames = 0\s*\n' +
-                 r'\s*self\.paramsd_invalid_frames = 0')
-  assert re.search(reset_block, src), \
+  assert 'self.loc_debounce = LocalizationDebounce()' in src, 'SelfdriveD がデバウンスのカウンタを作っていない'
+  assert re.search(r'else:\s*\n\s*self\.loc_debounce\.reset\(\)', src), \
     '免除中のカウンタリセットが無い = 免除が明けた瞬間に溜まった分で即発火する'
 
 
-def _load_comm_issue_event():
-  """alert_debounce を import せず (PC では cereal が無い) comm_issue_event と定数だけを取り出して実行する。"""
+def _load_alert_debounce():
+  """alert_debounce を import せず (PC では cereal が無い) 定数・comm_issue_event・LocalizationDebounce だけを取り出して実行する。"""
   import ast
   import types
   tree = ast.parse(_read(ALERT_DEBOUNCE_PY))
-  want = {'COMM_INVALID_DEBOUNCE_SERVICES', 'COMM_INVALID_DEBOUNCE_FRAMES', 'comm_issue_event'}
-  nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want) or
+  want = {'LOCALIZATION_DEBOUNCE_FRAMES', 'LocalizationDebounce',
+          'COMM_INVALID_DEBOUNCE_SERVICES', 'COMM_INVALID_DEBOUNCE_FRAMES', 'comm_issue_event'}
+  nodes = [n for n in tree.body if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in want) or
            (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in want for t in n.targets))]
-  assert len(nodes) == 3, 'comm_issue_event / COMM_INVALID_DEBOUNCE_* がモジュール直下に無い'
+  assert len(nodes) == len(want), 'alert_debounce.py の定数 / comm_issue_event / LocalizationDebounce がモジュール直下に揃っていない'
   ns = {'EventName': types.SimpleNamespace(commIssue='commIssue', commIssueAvgFreq='commIssueAvgFreq'), 'DT_CTRL': 0.01}
   exec(compile(ast.Module(body=nodes, type_ignores=[]), ALERT_DEBOUNCE_PY, 'exec'), ns)
   return ns
@@ -1245,7 +1489,7 @@ def test_selfdrived_comm_issue_invalid_debounce_survives():
   ⚠ 4Hz の 3 段連鎖なので最悪 0.75 秒 (実測最大 708ms、route 14c) ⇒ 窓は 0.8 秒。PLN-7 の 0.6 秒では漏れる。
   ⇒ alive / 周期 / 集合外の invalid は即、集合内の valid だけの NG は窓を超えたときだけ上げる。
   """
-  ns = _load_comm_issue_event()
+  ns = _load_alert_debounce()
   f, window, chain = ns['comm_issue_event'], ns['COMM_INVALID_DEBOUNCE_FRAMES'], ns['COMM_INVALID_DEBOUNCE_SERVICES']
   assert window >= 76, f'窓 {window} フレームは 4Hz 3 段連鎖の最悪 0.75 秒より短い'
   assert window <= 100, f'窓 {window} フレームは長すぎる (soft disable の 3 秒に食い込む)'
@@ -1271,7 +1515,7 @@ def test_selfdrived_comm_issue_invalid_debounce_survives():
   assert f(True, True, {'lateralDelay'}, frames)[0] == 'commIssue'
 
   src = _read(SELFDRIVED_PY)
-  assert 'from openpilot.selfdrive.selfdrived.alert_debounce import BIG_MODEL_WARMUP, LOCALIZATION_DEBOUNCE_FRAMES, comm_issue_event' in src, \
+  assert 'from openpilot.selfdrive.selfdrived.alert_debounce import BIG_MODEL_WARMUP, LocalizationDebounce, comm_issue_event' in src, \
     'selfdrived.py が窓の定数と判定を alert_debounce から取っていない'
   assert re.search(r'comm_event, self\.comm_invalid_frames = comm_issue_event\(', src), '本体から comm_issue_event を呼んでいない'
   assert re.search(r'if comm_ok or big_model_settling:\s*\n\s*self\.comm_invalid_frames = 0', src), \
@@ -1823,3 +2067,84 @@ def test_pln17_planner_calls_lead_creep_and_constants_stay_safe():
   # 呼ぶ場所: MPC とモデルの止まれが出そろったあと・PLN-9 (e2e を候補に入れるかの判定) より前
   assert src.index('output_should_stop_mpc = should_stop(') < call.start() < src.index('if e2e_wants_decel('), 'lead_creep を呼ぶ位置がずれた'
   assert LEAD_CREEP_PY in GS_TOUCHED_FILES
+
+
+# ===========================================================================
+# 12) 走りを決める純関数を動かして見る (12-09: 文字列の見張りだけだった所に足した)
+#     上流ファイルの中の「呼び出しの形」は上の各テストが見る。ここは値と分岐を実際に計算させる。
+# ===========================================================================
+
+def test_pln9_e2e_candidate_gate_behaves():
+  """PLN-9 / PLN-11b の門 (e2e_wants_decel): e2e を min の候補に入れるのは、モデルが減速・停止したい場面だけ。
+
+  上流 (Autospeed) は常に入れるので、門が落ちると lead なしの加速がモデル任せに戻る (36-54km/h で aTarget p50 0.09)。
+  """
+  want = {'E2E_DECEL_GATE', 'E2E_LOW_V', 'E2E_LOW_GO_MARGIN', 'E2E_SLOWDOWN_N', 'E2E_SLOWDOWN_FRAC', 'PLAN_GO_IDX', 'e2e_wants_decel'}
+  gate = _exec_parts(LONG_PLANNER_PY, want, {'np': _scalar_np()})['e2e_wants_decel']
+
+  def flat(v):
+    return [v] * 33
+
+  # 止まれと、はっきりした減速 (-0.3 より深い) は速度によらず入れる
+  assert gate(20.0, 0.5, True, flat(20.0)), '止まれが立っているのに e2e が候補に入らない (停止に必須)'
+  assert gate(20.0, -0.4, False, flat(20.0)), 'モデルが -0.4 で減速したいのに e2e が候補に入らない'
+  # 巡航中: 計画速度が約 4 秒先までに 0.85 倍を下回る = 減速するつもり。変わらなければ入れない (加速は巡航候補で決める)
+  assert not gate(15.0, 0.2, False, flat(15.0)), '減速するつもりのない場面で e2e が候補に入った = lead なしの加速がモデル任せに戻る'
+  assert gate(15.0, 0.2, False, [15.0 - 0.2 * i for i in range(33)]), '計画が 4 秒先で 0.73 倍まで落ちるのに e2e が入らない'
+  assert not gate(15.0, 0.2, False, [15.0 - 0.05 * i for i in range(33)]), '計画が 0.93 倍に落ちるだけで e2e が入った (0.85 倍が境目)'
+  # 低速 (18km/h 未満): 計画が加速を描いていない限り入れる (前車なしの赤信号で巡航候補が加速しないように)
+  assert gate(2.0, 0.0, False, flat(2.0)), '低速で e2e が外れた = 前車なしの赤信号で巡航候補が加速を出す'
+  go = [2.0 + 0.05 * i for i in range(33)]   # 約 2.2 秒先 (PLAN_GO_IDX) で v + 0.75
+  assert not gate(2.0, 0.0, False, go), '低速で計画が加速を描いても e2e が残る = 発進後 25km/h までモデルの弱い加速になる (PLN-11b)'
+  assert gate(2.0, 0.0, True, go), '止まれが立っているのに低速で e2e が外れた = 赤で巡航候補が加速する'
+  assert gate(2.0, 0.0, False, flat(2.0 + 0.3)), '計画が v + 0.3 ちょうどで外れた (超えたときだけ)'
+  # 計画が読めない (短い) ときは上流どおり入れる (安全側)
+  assert gate(15.0, 0.2, False, [15.0] * 5) and gate(2.0, 0.0, False, [])
+
+
+def test_pln1_7_extra_stop_distance_behaves():
+  """PLN-1_7 の上乗せ量: 前車が止まっているときだけ全量、動いていれば抜ける。停止から少し進むだけのときは上乗せしない (10-10)。"""
+  want = {'EXTRA_STOP_DISTANCE', 'EXTRA_STOP_DISTANCE_BP', 'EXTRA_STOP_EGO_BP', 'get_extra_stop_distance'}
+  extra = _exec_parts(LONG_MPC_PY, want, {'np': _scalar_np()})['get_extra_stop_distance']
+  assert extra(0.0) == 1.0 and extra(1.0) == 1.0, '前車が止まっているのに上乗せが全量でない (PLN-14 と対の 1.0m)'
+  assert extra(2.0) == 0.5 and extra(3.0) == 0.0 and extra(15.0) == 0.0, '前車が動いているのに上乗せが残る = 巡航の車間まで伸びる'
+  # 止まってからの自車の最高速: 2 m/s までは上乗せなし (停止目標 6m)、4 m/s 以上で全量 (走ってきた停止は今までどおり)
+  assert extra(0.0, 2.0) == 0.0 and extra(0.0, 3.0) == 0.5 and extra(0.0, 4.0) == 1.0 and extra(0.0, 30.0) == 1.0, \
+    '止まってからの最高速によるフェードが変わった = 少し進んで止まり直すと 7-8m 空く挙動に戻る'
+
+
+def test_pln14_v_desired_rc_behaves():
+  """PLN-14 の時定数: 減速を計画している間の低速だけ 0.2 秒 (実速度へ速く寄せる)。加速・発進と 29km/h 以上は上流の 2.0 秒。"""
+  want = {'V_DESIRED_RC', 'V_DESIRED_RC_DECEL', 'V_DESIRED_RC_DECEL_BP', 'get_v_desired_rc'}
+  rc = _exec_parts(LONG_PLANNER_PY, want, {'np': _scalar_np()})['get_v_desired_rc']
+  assert rc(3.0, 0.5) == 2.0 and rc(3.0, 0.0) == 2.0, '加速・発進 (前回の目標 >= 0) まで実速度寄りになっている (sim で評価していない)'
+  assert rc(3.0, -0.5) == 0.2 and rc(5.0, -0.5) == 0.2, '止まり際 (18km/h 以下の減速) の時定数が 0.2 秒でない'
+  assert abs(rc(6.5, -0.5) - 1.1) < 1e-9, '18-29km/h の間が直線でつながっていない'
+  assert rc(8.0, -0.5) == 2.0 and rc(20.0, -0.5) == 2.0, '29km/h 以上の減速まで実速度寄りになっている (sim で評価していない)'
+
+
+def test_more_aggressive_personality_values_behave():
+  """4 段目の personality (moreAggressive、GS 追加) を、personality で分岐する関数に実際に渡して見る。
+
+  11-06: 上流が 3 段だけの関数を足し、moreAggressive の c4 で plannerd が起動直後に落ちた (engage 不可)。
+  test_every_personality_switch_handles_more_aggressive は分岐の数を文字列で数える。ここは値まで見る。
+  """
+  log = _fake_log()
+  p = log.LongitudinalPersonality
+  mpc = _exec_parts(LONG_MPC_PY, {'get_jerk_factor', 'get_T_FOLLOW'}, {'log': log})
+  boost = _exec_parts('openpilot/selfdrive/controls/lib/accel_boost.py', {'get_accel_boost'}, {'log': log})['get_accel_boost']
+  t_follow, jerk = mpc['get_T_FOLLOW'], mpc['get_jerk_factor']
+  assert [t_follow(x) for x in (p.relaxed, p.standard, p.aggressive, p.moreAggressive)] == [1.45, 1.45, 1.25, 1.0], \
+    '車間時間が変わった (moreAggressive は 1.0 秒 = aggressive より 100km/h で約 7m 近い)'
+  assert [jerk(x) for x in (p.relaxed, p.standard, p.aggressive, p.moreAggressive)] == [1.0, 1.0, 0.5, 0.5], \
+    '加減速の硬さが変わった (moreAggressive は aggressive と同じ)'
+  assert [boost(x) for x in (p.relaxed, p.standard, p.aggressive, p.moreAggressive)] == [(0.0, 0.0), (0.15, 0.1), (0.3, 0.2), (0.3, 0.2)], \
+    '上流の加速ブーストの値が変わった (moreAggressive は aggressive と同じ)'
+  for f in (t_follow, jerk, boost):
+    with pytest.raises(NotImplementedError):
+      f(9)
+  # 巡航候補の加速上限: 停止では表のまま (1.6)、108km/h では moreAggressive だけ 1.2 倍 (12-04 user 判断)
+  max_accel = _load_cruise_law()['get_max_accel']
+  assert all(max_accel(0.0, x) == 1.6 for x in (p.relaxed, p.standard, p.aggressive, p.moreAggressive)), '停止時の加速上限が 1.6 でない'
+  assert abs(max_accel(30.0, p.standard) - 0.7333) < 1e-3 and abs(max_accel(30.0, p.moreAggressive) - 0.88) < 1e-3, \
+    '108km/h の加速上限が変わった (標準 0.73、moreAggressive はその 1.2 倍 = 0.88)'

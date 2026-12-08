@@ -22,21 +22,12 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import Lon
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
-# PLN-5 (2026-09-06): 巡航の減速要求は摩擦ブレーキに入らない深さまでにする (user 判断)。
-# a_cruise = clip(v_cruise - v_ego, A_CRUISE_MIN, max_accel) は設定速度との差 (m/s) をそのまま
-# 加速度 (m/s^2) にするので、-1.2 だと設定を 10km/h 下げただけで即 -1.2 が立つ。GS 450h の回生では出ない
-# 深さなので摩擦ブレーキが入り、後続から見てブレーキランプが点く。
-# 実測 (09-05 route 045 の 9 seg、archive/probes/_acc_brake_threshold.py):
-#   PCM_CRUISE(466) の ACC_BRAKING は aTarget が -0.5 より深い全帯で点灯率 1.000、-0.3 より浅いと
-#   0.03 以下。UN R13-H は 0.7 m/s^2 以下での制動灯点灯を禁止しているので -0.5 なら灯火には
-#   出ない見込み (⚠ 実車での目視確認は未実施。点いていたら -0.3 に落とす)。
-# ⚠ 本当に制動が要る場面 = 前車追従 (MPC 候補) と e2e 候補はこの定数を通らないので影響しない。
-#   下り坂の速度超過もここに含まれるが、user 判断で「ブレーキを踏むほどではない」= -0.5 のまま。
-# (10-19 追従: upstream も #39060 で同じ -0.5 にした)
-# ★ PLN-12 (10-20) で -0.3 に下げた (user 判断「-0.3」): 車に送った指令 (carOutput) で測り直すと ACC_BRAKING は
-#   -0.25..-0.3 で 23%・-0.4 前後で 50%・-0.5..-0.6 で 94% 立つ (0f6-0f9、_acc_brake_threshold.py)。上の「-0.5 なら点かない」は
-#   目標 aTarget で測っていたための誤り (GS の carcontroller は目標と実測の差を PID で足すので、指令は目標より深くなる)。
-#   carcontroller 側の GS_SHALLOW_DECEL_FLOOR と同じ値にしておく (浅い要求を補正でこれより深くしない)
+# GS450h PLN-5 / PLN-12 (09-06 に -0.5、10-20 user 判断「-0.3」): 巡航の減速要求は制動灯側に入りにくい深さまで (上流は -0.5)。
+# a_cruise = clip(v_cruise - v, A_CRUISE_MIN, max_accel) は設定速度との差をそのまま加速度にするので、深いと設定を下げただけで
+# 摩擦ブレーキが入る。車に送った指令で測ると ACC_BRAKING は -0.25..-0.3 で 23%・-0.4 前後で 50%・-0.5..-0.6 で 94% 立つ
+# (archive/probes/_acc_brake_threshold.py。目標 aTarget で測ると浅く見える = carcontroller が目標と実測の差を足すため)。
+# carcontroller の GS_SHALLOW_DECEL_FLOOR と同じ値にしておく (浅い要求を補正でこれより深くしない)。
+# ⚠ 前車追従 (MPC 候補) と e2e 候補はこの定数を通らない。下り坂の速度超過はここに含まれる (user 判断で浅いまま)
 A_CRUISE_MIN = -0.3
 # 上流 #39574 (12-05) は、ドライバーが反応しない / 警告で op が降りる途中 (controlsState.forceDecel) の巡航の下限だけ -1.2 に戻した。
 # GS は入れない (user 12-08「まえのまま」): その減速も 09-06 からと同じ A_CRUISE_MIN まで。
@@ -46,19 +37,13 @@ A_CRUISE_MIN = -0.3
 #   下限を通す形 (a_cruise_min / a_min) は上流と同じにしてあるので、上流どおりにするならこの値を -1.2 にするだけ
 A_FORCE_DECEL_MIN = A_CRUISE_MIN
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
-# PLN-1_8 (2026-08-29): e2e の action ヘッドは -2.7 付近で飽和する。route 016 の信号停止では
-# 同じモデルの経路 (modelV2.acceleration) が -3.3 を描いているのに action は -2.67 止まりで、
-# 止まりきれずにドライバーがブレーキを踏んだ。経路が -3.0..-3.5 を描いた 51 フレームは
-# action が全部 -2.6x に潰れており、分布の裾ではなく飽和。壁はモデルの中にあって外からは
-# 動かせないので、**同じモデルの経路**を持ってきて min() を取り、床で開け幅を決める。
-#
-# ⚠ 定数オフセットやスケールでは代用できない。壁に当たっていない route (00e、走行 11377
-#   フレーム) で経路方式は 0 件なのに、一律 -0.4 は 2 件・1.25 倍も 2 件発火する。
-#   **床を付けても減らない** — 誤発火は -2.10 -> -2.50 で床 -3.0 に届かないため。
-#   床は「どこまで深くするか」の摘みで、「いつ発火するか」には関与しない。門になるのは
-#   min() の方で、経路が action より浅ければ自動的に何も起きない。
-# ⚠ modeld ではなく planner に置く。modeld で潰すと modelV2.action の記録値が補正後になり、
-#   壁の位置をログから測り続けられなくなる (計測 = archive/probes/_e2e_accel_ceiling.py)。
+# GS450h PLN-1_8 (08-29): e2e の action ヘッドは -2.7 付近で飽和する。同じモデルの経路 (modelV2.acceleration) が -3.3 を描いても
+# action は -2.67 止まりで、信号で止まりきれずドライバーが踏んだ。同じモデルの経路を持ってきて min() を取り、床で深さを決める。
+# 12-07: FTMV1.1 でも生の指令は -2.0 付近で頭打ちで、外すと強いブレーキの 7 場面で指令が浅くなる (最大 -2.73 -> -2.05) = 残す。
+# ⚠ 定数オフセットやスケールでは代用できない (壁に当たっていない route でも誤発火し、床を付けても減らない)。
+#   床は「どこまで深くするか」だけで「いつ発火するか」には関与しない。門は min() のほうで、経路が action より浅ければ何も起きない。
+# ⚠ modeld ではなく planner に置く。modeld で潰すと modelV2.action の記録が補正後になり、壁の位置をログから測れなくなる
+#   (計測 = archive/probes/_e2e_accel_ceiling.py)。
 E2E_ACCEL_PATH_GATE = -2.0   # これより深い要求のときだけ経路を見る
 E2E_ACCEL_PATH_FLOOR = -3.0  # ここより深くはしない (ACCEL_MIN -3.5 に 0.5 残す)
 E2E_ACCEL_PATH_N = 9         # 経路の先頭 0.6s (ModelConstants.T_IDXS[8] = 0.625)
@@ -90,12 +75,11 @@ E2E_SLOWDOWN_N = 21          # modelV2.velocity の先頭 ~4.4s (T_IDXS[20] = 3.
 E2E_SLOWDOWN_FRAC = 0.85     # 計画速度の最小がこれ x v_ego を下回る = モデルは減速するつもり
 E2E_GATE_HOLD = 1.0          # [s] 一度入れたら最低これだけ保持 (わずかな出入りで指令が跳ねないように)
 
-# GS450h PLN-10 (10-19, user 判断「L2 なので有効でよい」): lead なしの停止から自動で出ない = 青でも action ヘッドが
-# shouldStop / accel ~0 のまま (08-20 以降 big の lead なし停止 81 回中 34 回がドライバー発進)。同じモデルの計画速度が
-# 動いたら e2e の止まれを外す。持続の確認は longcontrol の PLN-3 (止まれが 1.5s 解け続けたら発進) に任せる。
-# 事前評価 (_launch_accel_probe.py --go-rules、08-20 以降 204 route / 81 停止、持続 1.5s、20Hz 判定):
-#   0.1 m/s = 早く出られる 57 / ⚠ 赤で許可 2 (0dc・0d8、fcam で赤を確認) / 救えない 22。user 10-19「偽陽性は許容する」で
-#   救える回数が最大の値。計画の最遠点位置 (GreenLightAlert と同じ 30m) で判定する案は 48 / 4 / 29 で劣る
+# GS450h PLN-10 (10-19, user 判断「L2 なので有効でよい」「偽陽性は許容する」): lead なしの停止から自動で出ない = 青でも action
+# ヘッドが止まれのまま (big の lead なし停止 81 回中 34 回がドライバー発進)。同じモデルの計画速度が動いたら e2e の止まれを外す。
+# 持続の確認は PLN-3 (resume_gate.py。止まれが 1.5s 下り続けたら発進) に任せる。
+# 0.1 m/s は救える回数が最大の値: 81 停止で早く出られる 57 / ⚠ 赤で許可 2 (fcam で赤を確認) / 救えない 22
+# (_launch_accel_probe.py --go-rules)。計画の最遠点位置で判定する案は 48 / 4 / 29 で劣る
 PLAN_GO_V = 0.1              # [m/s] modelV2.velocity の T_IDXS[15] (~2.2s 先) がこれを超えたら
 PLAN_GO_IDX = 15             # ⚠ 1 点は 20Hz で揺れ (route ed は 0.08-0.38)、1 フレーム割ると PLN-3 の 1.5s がリセットされる
                              #   = ed は救えない。区間の最大 (1.0-3.9s 先) で見ると揺れは消えるが、赤のうちに遠い側が上がって
@@ -111,14 +95,11 @@ PLAN_GO_ACCEL = 0.5          # [m/s^2] 発進の加速度の下限 (穏やかに
 E2E_STOP_PLAN_V = 1.0        # [m/s] modelV2.velocity (~10s 先まで) の最小がこれ未満 = モデルは止まるつもり
 
 # GS450h PLN-14 (11-13, user 判断「実装する」): 停止車間のばらつきを減らす。上流は MPC を「計画上の速度」(v_desired_filter = 実速度へ
-# 2.0s で寄せつつ自分の目標加速度を積分した値) から解く。GS は低速の減速で車の減速が指令より浅く (v 1-2 m/s で +0.3 m/s^2、
-# carcontroller の PID は 0.1 前後のずれを埋めない)、計画速度が実速度より 0.24 m/s 低いまま止まりに行くので、その停止での車の効き具合と
-# 接近速度で止まる位置が動く。減速を計画している間の低速だけ実速度へ速く寄せる = MPC が実際の速度から解く。
-# 閉ループ sim (c4 /data/c4_probe/stop_sim.py = openpilot repo archive/probes/_stop_sim.py、現行コードの実走 105 停止を再現):
-#   停止車間 p10-p90 の幅 1.27 -> 1.06m、坂 1° あたり 7.1 -> 3.8cm、車の効き具合との相関 -0.45 -> -0.13、減速の硬さ (jerk p90) 1.50 -> 1.46。
-#   carcontroller の補正を強める案 (ki x4・積分の巻き戻し停止・feedforward) は止まる位置が 0.6-1.1m 遠くなるだけで幅は減らない。
-# ⚠ これだけだと止まる位置が 0.75m 遠くなる。long_mpc の EXTRA_STOP_DISTANCE を 2.0 -> 1.0 にして今の位置 (p50 4.9 -> 4.7m) に合わせてある。
-#   片方だけ戻さないこと。
+# 2.0s で寄せつつ自分の目標加速度を積分した値) から解く。GS は低速の減速で車の減速が指令より浅く、計画速度が実速度より 0.24 m/s
+# 低いまま止まりに行くので、その停止での車の効き具合と接近速度で止まる位置が動く。減速を計画している間の低速だけ実速度へ速く寄せる。
+# 閉ループ sim (archive/probes/_stop_sim.py、実走 105 停止を再現): 停止車間 p10-p90 の幅 1.27 -> 1.06m、坂 1° あたり 7.1 -> 3.8cm。
+# carcontroller の補正を強める案は止まる位置が遠くなるだけで幅は減らない。
+# ⚠ これだけだと止まる位置が 0.75m 遠くなる。long_mpc の EXTRA_STOP_DISTANCE を 2.0 -> 1.0 にして合わせてある。片方だけ戻さないこと。
 # ⚠ 加速・発進 (前回の目標 >= 0) と 29km/h 以上は上流のまま。sim で確かめたのは停止だけで、速度の計測ノイズは入れていない。
 V_DESIRED_RC = 2.0                    # [s] 上流の値
 V_DESIRED_RC_DECEL = 0.2              # [s] 減速を計画している間、V_DESIRED_RC_DECEL_BP[0] 以下で
@@ -272,13 +253,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
     # GS450h PLN-16 (12-04 user 判断「SCC Vision でなく上流のカーブ減速を使う・深さは今と同じ -0.3」): 上流 #39307 のカーブ減速
     # (6 秒先までに横 2.8 m/s^2 を超える予測で最大 -0.5、0.5 m/s^3 で出入り) は e2e でなく巡航候補の目標に乗せる (get_cruise_target)。
-    # 上流の式どおり e2e に足すと下の門と噛み合わない (12-04 追従時に新旧の planner を同じ入力で回して確認):
-    #   - lead なし: 足した値が E2E_ACCEL_PATH_GATE を割ると PLN-11c の床が外れ、-0.3 から -2.0 へ 1 フレームで落ちる
-    #   - lead あり: PLN-9 の門が開き、普段は候補に無い e2e (弱い加速 - 0.5) が min を取って指令が 1.0 前後落ちる
-    # ⚠ SCC Vision が ON の間は LongitudinalPlannerSP._update_curve_speed が NoCurveSpeed に差し替えるので 0 のまま
-    #   (= カーブは SCC Vision が受け持つ)。どちらを使うかは c4 の設定で切り替える。
-    #   12-06: SCC Vision の GS 調整 (PLN-6、進入減速の床と曲率別の横 G 上限) は外して上流と同一に戻した (c4 は 12-04 から OFF)。
-    #   ON に戻すと上流そのままの SCC Vision になる。GS 調整が要るなら 6748ed8653 の vision_controller.py から戻す
+    # ⚠ 上流の式どおり e2e に足さない (新旧の planner を同じ入力で回して確認)。lead なしでは足した値が E2E_ACCEL_PATH_GATE を割って
+    #   PLN-11c の床が外れ (-0.3 から -2.0 へ 1 フレームで落ちる)、lead ありでは PLN-9 の門が開いて普段は候補に無い e2e が min を取る。
+    # ⚠ SCC Vision が ON の間は LongitudinalPlannerSP._update_curve_speed が NoCurveSpeed に差し替えるので 0 のまま (カーブは SCC Vision
+    #   が受け持つ。12-06 から GS 調整なしの上流そのまま。GS 調整が要るなら 6748ed8653 の vision_controller.py から戻す)
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
@@ -341,19 +319,16 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # forceDecel (v_cruise = 0) では目標が ~0 になり、今までどおり止まれを出す。PLN-16 のカーブ減速はここには入れない
     cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality, sm['controlsState'].curvature))
 
-    # 12-04 追従: 上流の加速ブースト (personality 別。計画が今の速度より先へ行くほど最大 +0.3 と加速の 2 割増し) は e2e 候補に乗る。
-    # GS では e2e が候補に入る場面 (減速・停止と 18km/h 未満) でしか効かない。
-    # ⚠ モデルが止まれ (action.shouldStop) と言っている間は乗せない。12-03 まで c4 で ON だった旧 sunnypilot ブーストと同じ条件。
-    #   PLN-10 がモデルの止まれを外して出るときは、これで PLAN_GO_ACCEL (穏やかに 0.5) のままになる (PLN-10 は赤での誤発進を
-    #   承知で入れた機能なので、そのときの強さは決めた値にしておく)。
-    #   旧ブーストと違う点 (新旧を同じ入力で回した実測、未調整): 旧は 1 m/s 未満では乗せず 2 m/s で全量だったが、上流の新ブーストは
-    #   止まっていても乗る = モデルが止まれを下ろしている発進は 0.5 でなく最大 0.9 で出る (3 m/s 到達が旧より 0.4-1.2 秒早い)。
-    #   モデルが止まれに転じると 1 フレームでブースト分 (最大 0.4) が抜ける (旧は 0.03 ずつ絞っていた)
-    # ⚠ 非有限は捨てて作り直す。modelV2.position が NaN / inf のフレームを 1 枚食うと上流のフィルタは固着する:
-    #   NaN なら以後 e2e 候補が min から黙って外れ (e2e の減速が効かなくなる)、+inf なら戻り値は有限のままブースト最大が乗り続ける。
-    #   ⇒ 戻り値だけでなくフィルタの中身も見る
-    # ⚠ PLN-16: ブーストにはカーブ減速を渡さない (0.0)。上流は渡してカーブ減速中のブーストを切るが、GS の e2e 候補は減速・停止と
-    #   18km/h 未満だけなので、渡すと発進直後の右左折 (予測横 2.8 超えは 20km/h 未満でも立つ) でブースト分が 1 フレームで抜ける
+    # 上流の加速ブースト (personality 別。計画が今の速度より先へ行くほど最大 +0.3 と加速の 2 割増し) は e2e 候補に乗る。
+    # GS では e2e が候補に入る場面 (減速・停止と 18km/h 未満) でしか効かない (12-07 user「加速はこれくらいでよい」= 上流には寄せない)。
+    # ⚠ モデルが止まれ (action.shouldStop) と言っている間は乗せない。PLN-10 がモデルの止まれを外して出るとき、e2e 候補は
+    #   PLAN_GO_ACCEL (穏やかに 0.5) のままになる (赤での誤発進を承知で入れた機能なので、出だしの強さは決めた値にしておく)。
+    #   0.5 で走り続けるわけではない: 計画が v + E2E_LOW_GO_MARGIN を超えて加速を描けば、PLN-11b で e2e が候補から外れて巡航候補に移る。
+    #   止まれが下りている発進は止まっていても乗るので最大 0.9 で出る。モデルが止まれに転じると 1 フレームでブースト分 (最大 0.4) が抜ける
+    # ⚠ 非有限は捨てて作り直す。modelV2.position が NaN / inf のフレームを 1 枚食うと上流のフィルタは固着する (NaN なら以後 e2e 候補が
+    #   min から黙って外れ、+inf なら戻り値は有限のままブースト最大が乗り続ける) ⇒ 戻り値だけでなくフィルタの中身も見る
+    # ⚠ PLN-16: ブーストにはカーブ減速を渡さない (0.0)。渡すと発進直後の右左折 (予測横 2.8 超えは 20km/h 未満でも立つ) で
+    #   ブースト分が 1 フレームで抜ける
     boosted_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, 0.0)
     if not np.all(np.isfinite([boosted_a_target_e2e, self.accel_boost.plan_ahead_filter.x, self.accel_boost.bias_filter.x])):
       self.accel_boost.reset()

@@ -32,7 +32,7 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.selfdrive.selfdrived.alert_debounce import BIG_MODEL_WARMUP, LOCALIZATION_DEBOUNCE_FRAMES, comm_issue_event  # GS450h
+from openpilot.selfdrive.selfdrived.alert_debounce import BIG_MODEL_WARMUP, LocalizationDebounce, comm_issue_event  # GS450h
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -142,10 +142,8 @@ class SelfdriveD:
     self.last_functional_fan_frame = 0
     self.events_prev = []
     self.logged_comm_issue = None
-    # GS450h PLN-7: localization 系の一過性 NG を数える (詳細は _LOC_DEBOUNCE_FRAMES の定義)
-    self.posenet_invalid_frames = 0
-    self.locationd_invalid_frames = 0
-    self.paramsd_invalid_frames = 0
+    # GS450h PLN-7: localization 系の一過性 NG を数える (窓と経緯は alert_debounce.py)
+    self.loc_debounce = LocalizationDebounce()
     # GS450h PLN-15: valid だけ落ちた commIssue の連続フレーム数 (窓は COMM_INVALID_DEBOUNCE_FRAMES)
     self.comm_invalid_frames = 0
     self.not_running_prev = None
@@ -504,28 +502,18 @@ class SelfdriveD:
       self.logged_comm_issue = None
 
     if not self.CP.notCar and not big_model_settling:  # localization has nothing to work with during the load
-      # GS450h PLN-7: 一過性の NG は数えるだけで上げない (窓の根拠 = LOCALIZATION_DEBOUNCE_FRAMES)
-      # ⚠ 上流 (10-08 追従): 一度も受信していないメッセージの既定値は localizer の故障ではないので seen で守る
-      device_motion = self.sm['deviceMotion']
-      dm_seen = self.sm.seen['deviceMotion']
-      paramsd_invalid = (self.sm.seen['vehicleParameters'] and not self.sm['vehicleParameters'].valid and
-                         cal_status == log.ExtrinsicsCalibration.Status.calibrated and
-                         not TESTING_CLOSET and (not SIMULATION or REPLAY))
-      self.posenet_invalid_frames = 0 if not dm_seen or device_motion.posenetOK else self.posenet_invalid_frames + 1
-      self.locationd_invalid_frames = 0 if not dm_seen or device_motion.inputsOK else self.locationd_invalid_frames + 1
-      self.paramsd_invalid_frames = self.paramsd_invalid_frames + 1 if paramsd_invalid else 0
-
-      if self.posenet_invalid_frames > LOCALIZATION_DEBOUNCE_FRAMES:
+      # the defaults of a message that was never received are not a localizer failure
+      # GS450h PLN-7: 条件は上流のまま。loc_debounce.over() で包み、窓を超えて続いたときだけ上げる (一過性の NG は数えるだけ)
+      if self.loc_debounce.over('posenet', self.sm.seen['deviceMotion'] and not self.sm['deviceMotion'].posenetOK):
         self.events.add(EventName.posenetInvalid)
-      if self.locationd_invalid_frames > LOCALIZATION_DEBOUNCE_FRAMES:
+      if self.loc_debounce.over('locationd', self.sm.seen['deviceMotion'] and not self.sm['deviceMotion'].inputsOK):
         self.events.add(EventName.locationdTemporaryError)
-      if self.paramsd_invalid_frames > LOCALIZATION_DEBOUNCE_FRAMES:
+      if self.loc_debounce.over('paramsd', self.sm.seen['vehicleParameters'] and not self.sm['vehicleParameters'].valid and
+                                cal_status == log.ExtrinsicsCalibration.Status.calibrated and
+                                not TESTING_CLOSET and (not SIMULATION or REPLAY)):
         self.events.add(EventName.paramsdTemporaryError)
     else:
-      # ⚠ 免除中にリセットしないと、免除が明けた瞬間に溜まったカウンタで即発火する
-      self.posenet_invalid_frames = 0
-      self.locationd_invalid_frames = 0
-      self.paramsd_invalid_frames = 0
+      self.loc_debounce.reset()  # GS450h PLN-7 ⚠ 免除中に戻さないと、免除が明けた瞬間に溜まった分で即発火する
 
     # conservative HW alert. if the data or frequency are off, locationd will throw an error
     if any((self.sm.frame - self.sm.recv_frame[s])*DT_CTRL > 10. for s in self.sensor_packets):
