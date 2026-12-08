@@ -534,8 +534,12 @@ def test_pln9_e2e_only_caps_when_decelerating():
   # 12-04 追従: 上流 #39266 は巡航候補に 1 秒フィルタ (smooth_value) を入れた。GS の巡航候補は旧版テーブル + ジャーク制限のまま
   # にしてある (入れると立ち上がりが遅くなる = user 10-20「発車後アクセルが弱い」の向き)。下限の a_target_prev (#39127) は上流どおり
   assert 'smooth_value(' not in src, '巡航候補に上流の 1 秒フィルタが入った = 加速の立ち上がりが遅くなる。入れるなら user に確認'
-  assert re.search(r'get_cruise_accel\(v_cruise, v_ego, a_cruise_prev, prev_output_a_target, self\.dt,\s*\n\s*personality,', src), \
-    '巡航候補の呼び出しが GS の形でない (今の指令からの立ち上げ / personality / カーブ制限のどれかが落ちた)'
+  # 12-09: 速度は上流 #39589 どおり計画速度 (v_desired_filter.x) を渡す (user 判断「入れて配る」)。実速度に戻すなら user に確認
+  assert re.search(r'get_cruise_accel\(v_cruise, self\.v_desired_filter\.x, a_cruise_prev, prev_output_a_target, self\.dt,\s*\n\s*personality,', src), \
+    '巡航候補の呼び出しが GS の形でない (計画速度 / 今の指令からの立ち上げ / personality / カーブ制限のどれかが落ちた)'
+  # 止まれの判定 (PLN-11a) は実速度のまま: 計画速度に替えると停止中の発進の門が動く (再生で確かめていない)
+  assert 'cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality,' in src, \
+    '巡航候補の止まれの判定が実速度でなくなった'
   assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset, a_min)' in src, \
     '巡航候補の目標が旧版テーブルを通っていない / カーブ減速 (PLN-16) が目標に渡っていない'
   # 12-04 追従: 上流 #39307 のカーブ減速 (curve_offset) を e2e に足すと GS の門と噛み合わない。新旧の planner を同じ入力で回すと、

@@ -330,7 +330,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # PLN-9: 巡航候補は前回 min を取っていなかったなら今の指令から立ち上げる (e2e -> 巡航の切替で指令が跳ねないように)。
     # ⚠ self.mpc.source は上の mpc.update() で上書きされるので、前回の選択は self.last_plan_source で持つ
     a_cruise_prev = self.a_cruise if self.last_plan_source == LongitudinalPlanSource.cruise else min(self.a_cruise, a_prev)
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, a_cruise_prev, prev_output_a_target, self.dt,
+    # 上流 #39589 (12-05、user 12-09「入れて配る」): 巡航候補は実速度でなく計画速度 (v_desired_filter.x) から計算する。
+    # 上流の説明は「設定速度付近の行き過ぎと振動を直す、ハイブリッドのトヨタの回転数は普通のまま」。
+    # GS は加速上限のテーブルとカーブの総加速度制限も同じ速度で引く。止まれの判定 (下の PLN-11a) は実速度のまま
+    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, a_cruise_prev, prev_output_a_target, self.dt,
                                      personality, sm['controlsState'].curvature, curve_offset, a_cruise_min)
     # PLN-11a: 止まれは立ち上げ前の目標で判定する。停止中は指令 (e2e の止まれ) から立ち上げるので self.a_cruise も
     # 0.1 未満にいて、PLN-10 が止まれを外しても巡航候補が止まれを出し続け、PLN-3 の 1.5s の始まりが遅れていた
