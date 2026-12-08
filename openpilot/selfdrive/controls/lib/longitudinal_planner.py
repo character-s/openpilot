@@ -77,11 +77,11 @@ E2E_GATE_HOLD = 1.0          # [s] 一度入れたら最低これだけ保持 (�
 
 # GS450h PLN-10 (10-19, user 判断「L2 なので有効でよい」「偽陽性は許容する」): lead なしの停止から自動で出ない = 青でも action
 # ヘッドが止まれのまま (big の lead なし停止 81 回中 34 回がドライバー発進)。同じモデルの計画速度が動いたら e2e の止まれを外す。
-# 持続の確認は PLN-3 (resume_gate.py。止まれが 1.5s 下り続けたら発進) に任せる。
+# 持続の確認は PLN-3 (resume_gate.py。止まれが 1.0s 下り続けたら発進。12-09 に 1.5s から) に任せる。
 # 0.1 m/s は救える回数が最大の値: 81 停止で早く出られる 57 / ⚠ 赤で許可 2 (fcam で赤を確認) / 救えない 22
 # (_launch_accel_probe.py --go-rules)。計画の最遠点位置で判定する案は 48 / 4 / 29 で劣る
 PLAN_GO_V = 0.1              # [m/s] modelV2.velocity の T_IDXS[15] (~2.2s 先) がこれを超えたら
-PLAN_GO_IDX = 15             # ⚠ 1 点は 20Hz で揺れ (route ed は 0.08-0.38)、1 フレーム割ると PLN-3 の 1.5s がリセットされる
+PLAN_GO_IDX = 15             # ⚠ 1 点は 20Hz で揺れ (route ed は 0.08-0.38)、1 フレーム割ると PLN-3 の窓 (1.0s) がリセットされる
                              #   = ed は救えない。区間の最大 (1.0-3.9s 先) で見ると揺れは消えるが、赤のうちに遠い側が上がって
                              #   赤の候補が 17-29 回に増える (20Hz 評価) ので不採用
 PLAN_GO_MAX_V = 3.0          # [m/s] ~11km/h 未満 (停止・発進直後) だけ
@@ -318,7 +318,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, a_cruise_prev, prev_output_a_target, self.dt,
                                      personality, sm['controlsState'].curvature, curve_offset, a_cruise_min)
     # PLN-11a: 止まれは立ち上げ前の目標で判定する。停止中は指令 (e2e の止まれ) から立ち上げるので self.a_cruise も
-    # 0.1 未満にいて、PLN-10 が止まれを外しても巡航候補が止まれを出し続け、PLN-3 の 1.5s の始まりが遅れていた
+    # 0.1 未満にいて、PLN-10 が止まれを外しても巡航候補が止まれを出し続け、PLN-3 の窓 (当時 1.5s) の始まりが遅れていた
     # (user 10-20「lead なし発車の反応が前より遅い」)。上流の巡航候補は停止中も上限にいるので止まれを出さない。
     # forceDecel (v_cruise = 0) では目標が ~0 になり、今までどおり止まれを出す。PLN-16 のカーブ減速はここには入れない
     cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality, sm['controlsState'].curvature))

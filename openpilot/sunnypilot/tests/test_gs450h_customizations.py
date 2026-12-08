@@ -439,12 +439,14 @@ def test_pln3_auto_resume_survives():
 
   12-09: 判定は resume_gate.py (ResumeGate) へ出した。longcontrol.py は門を作って毎フレーム呼ぶだけ。
   """
-  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_LEAD') == 0.5
+  # 12-09 (user 判断「両方縮めて配る」): 前車あり 0.5 -> 0.3、前車なし・big 1.5 -> 1.0。10-19 以降の 163 走行を archive/probes/_pln3_go_timer.py で
+  # 数え、この窓でも余計に発進する場面が無いことを確かめた。⚠ 前車ありは今のモデル (FTMV1.1) での話 = モデルを替えたら数え直す
+  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_LEAD') == 0.3, '前車ありの窓が 0.3s から変わっている (12-09 に 0.5 -> 0.3)'
   assert _literal(RESUME_GATE_PY, 'PLN3_LEAD_SUSTAIN') == 1.0
   assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD') is None, \
     'small model で自動発進が有効になっている。big 限定が仕様'
-  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') == 1.5, \
-    '青発進 sustain が 1.5s から変わっている (08-26 に 2.0 -> 1.5)'
+  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') == 1.0, \
+    '青発進 sustain が 1.0s から変わっている (08-26 に 2.0 -> 1.5、12-09 に 1.0。163 走行で門が止めた GO の最長は 0.75s)'
   # 上流ファイル側の形 (追従で落ちやすい所): 門を作る・毎フレーム呼ぶ・stopping から出る条件に入れる・hasLead を渡す
   src = _read(LONGCONTROL_PY)
   assert 'self.resume_gate = ResumeGate(DT_CTRL, CP.deprecated.vEgoStarting, params or Params())' in src, \
@@ -454,7 +456,7 @@ def test_pln3_auto_resume_survives():
     'stopping から pid へ出る条件に門が入っていない = 止まれが 1 フレーム下りただけで発進する'
   assert 'resume_ok=resume_ok)' in src, '状態遷移に門の結果を渡していない'
   assert 'has_lead=long_plan.hasLead' in _read('openpilot/selfdrive/controls/controlsd.py'), \
-    'controlsd が hasLead を longcontrol に渡していない = 前車ありの発進まで前車なしの窓 (1.5s / 無効) になる'
+    'controlsd が hasLead を longcontrol に渡していない = 前車ありの発進まで前車なしの窓 (1.0s / 無効) になる'
 
 
 def test_pln3_resume_gate_waits_for_sustained_go():
@@ -462,24 +464,24 @@ def test_pln3_resume_gate_waits_for_sustained_go():
   mod = _resume_gate()
   for big in (False, True):
     n = _frames_to_go(mod, big, has_lead=True)
-    assert n is not None and 49 <= n <= 51, f'前車ありの発進が {n} フレーム (0.5 秒 = 50 のはず。big={big})'
+    assert n is not None and 29 <= n <= 31, f'前車ありの発進が {n} フレーム (0.3 秒 = 30 のはず。big={big})'
   n = _frames_to_go(mod, True, has_lead=False)
-  assert n is not None and 149 <= n <= 151, f'前車なし・big の発進が {n} フレーム (1.5 秒 = 150 のはず)'
+  assert n is not None and 99 <= n <= 101, f'前車なし・big の発進が {n} フレーム (1.0 秒 = 100 のはず)'
   assert _frames_to_go(mod, False, has_lead=False) is None, 'small model が前車なしで自動発進した (big 限定が仕様)'
 
 
 def test_pln3_resume_gate_restarts_when_go_flickers():
-  """止まれが 1 フレームでも戻ったら数え直す。実走で見た「途中で止まれに戻った GO」の最長は 1.35 秒 = 何度来ても出ない。"""
+  """止まれが 1 フレームでも戻ったら数え直す。10-19 以降の 163 走行で門が止めた GO の最長は 0.75 秒 = 何度来ても出ない。"""
   mod = _resume_gate()
   gate, _ = _stopped_gate(mod, big=True)
   for _ in range(5):
-    outs = [gate.update(False, False, 0.0) for _ in range(135)]
-    assert not any(outs), '1.35 秒の GO で門が開いた (前車なし 1.5 秒の窓が効いていない)'
+    outs = [gate.update(False, False, 0.0) for _ in range(75)]
+    assert not any(outs), '0.75 秒の GO で門が開いた (前車なし 1.0 秒の窓が効いていない)'
     assert not gate.update(True, False, 0.0)
 
 
 def test_pln3_resume_gate_ignores_brief_lead():
-  """hasLead が 1 秒続くまでは前車ありの短い窓 (0.5 秒) を使わない (一瞬だけ現れる幽霊 lead で出ない)。"""
+  """hasLead が 1 秒続くまでは前車ありの短い窓 (0.3 秒) を使わない (一瞬だけ現れる幽霊 lead で出ない)。"""
   mod = _resume_gate()
   gate, _ = _stopped_gate(mod, big=False)   # small・前車なし = 自動発進しない状態
   outs = [gate.update(False, True, 0.0) for _ in range(90)]
@@ -647,7 +649,7 @@ def test_longcontrol_holds_stopping_until_the_resume_gate_opens():
     return None
 
   n = frames_to_pid(big=True)
-  assert n is not None and 149 <= n <= 151, f'前車なし・big の発進が {n} フレーム (1.5 秒 = 150 のはず)'
+  assert n is not None and 99 <= n <= 101, f'前車なし・big の発進が {n} フレーム (1.0 秒 = 100 のはず)'
   assert frames_to_pid(big=False) is None, 'small model が前車なしで stopping を抜けた'
   assert frames_to_pid(big=True, brake=True) is None, 'ブレーキを踏んでいるのに stopping を抜けた (上流の条件が落ちた)'
 
@@ -800,7 +802,7 @@ def test_pln10_plan_go_survives():
 
   ⚠ 赤信号でも計画が跳ねることがある (0dc で 1.41 m/s) = 赤で出る可能性を承知で入れている (user「L2 なので有効でよい」
   「偽陽性は許容する」)。閾値 0.1 m/s = 81 停止で早く出られる 57 / 赤で許可 2 / 救えない 22 (20Hz 評価)。
-  持続の確認は longcontrol の PLN-3 (lead なし big = 1.5s) に任せているので、そちらを下げると誤発進が増える。
+  持続の確認は PLN-3 (resume_gate.py、lead なし big = 1.0s。12-09 に 1.5 から) に任せているので、そちらを下げると誤発進が増える。
   """
   src = _read(LONG_PLANNER_PY)
   assert 0.0 < _literal(LONG_PLANNER_PY, 'PLAN_GO_V') <= 0.3, '計画速度の閾値が範囲外 (0.1 で ed が救える、0.3 超は効果が減る)'
@@ -813,7 +815,7 @@ def test_pln10_plan_go_survives():
     'PLN-10 の「一度止まってから」の門 (standstill で立て、PLAN_GO_MAX_V で下ろす) が崩れた'
   assert re.search(r'if \(self\.plan_go_armed and v_ego < PLAN_GO_MAX_V', src), 'PLN-10 の発火条件が停止の門を見ていない'
   assert 'self.plan_go_armed = False  #' in src, '__init__ で門を初期化していない'
-  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') >= 1.5, \
+  assert _literal(RESUME_GATE_PY, 'PLN3_GO_SUSTAIN_NOLEAD_BIG') >= 1.0, \
     'PLN-10 の持続確認は PLN-3 の lead なし sustain に依存している (下げると赤での誤発進が増える)'
 
 
