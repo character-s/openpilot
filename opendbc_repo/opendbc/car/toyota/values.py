@@ -58,7 +58,11 @@ class CarControllerParams:
       # panda 側は max_rate_up=25 なので mirror 不要。実測の根拠 = archive/probes/_steer_rate_hit.py
       # 09-08: 20 -> 17 (0->1500 が 0.75s -> 0.88s)。CTM (Cinque Terre) のモデル特性による低速の左右往復 (振動) を
       # 立ち上がりを鈍らせて抑える試み。しばらく使って判定する。panda 側 25 以下なので mirror 不要。
-      self.STEER_DELTA_UP = 17
+      # 12-08: 17 -> 20 に戻す (user 判断)。17 に下げた理由の左右往復は FTMV1.1 では出ていない (5-30km/h の 1.5-3.2Hz 帯パワーは CTM の 1/4-1/6)。
+      # 開ループの試算 (archive/probes/_delta_up_sim.py、FTMV1.1 の route 198-19d): 20 で揺れの指標 +7% (5-30km/h) / +12% (30-60km/h)、
+      # 0->1500 が 0.88s -> 0.75s。17 でも横 active の 13% (一般道 22%) で上限に張り付いていた。
+      # ⚠ 低速の左右往復が再発するかは走らないと分からない (車が動けば次の指令も変わる)。出たら 17 に戻す。モデルを替えたら見直す。
+      self.STEER_DELTA_UP = 20
       # Stage 8: 戻しの上限は delta 値でなく EPS の追従能力。fault は全て |torque|>=741 の高トルク帯で乖離が
       # STEER_ERROR_MAX に達した瞬間、clip の 9 割は |torque|<500 → トルク帯で分け、高側は実証済みの 45。
       self.STEER_DELTA_DOWN = 45
