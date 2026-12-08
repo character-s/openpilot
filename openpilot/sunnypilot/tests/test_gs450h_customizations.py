@@ -1043,9 +1043,23 @@ def test_pln5_cruise_decel_floor_survives():
 
 
 def _load_cruise_law():
-  """planner を import せず (PC では cereal / acados が無い) 巡航候補の関数と、それが読む定数だけを取り出して実行する。"""
+  """planner を import せず (PC では cereal / acados が無い) 巡航候補の関数と、それが読む定数だけを取り出して実行する。
+
+  ⚠ numpy も使わない (この CI は pytest しか入れない。12-08 に numpy を import して CI だけ落ちた)。
+    3 つの関数が呼ぶのはスカラーの np.interp / np.clip / np.sqrt だけなので、同じ結果になる小さな代用品を渡す。
+  """
+  import math
   import types
-  import numpy as np
+
+  def interp(x, xp, fp):
+    if x <= xp[0]:
+      return fp[0]
+    for i in range(1, len(xp)):
+      if x <= xp[i]:
+        return fp[i - 1] + (fp[i] - fp[i - 1]) * (x - xp[i - 1]) / (xp[i] - xp[i - 1])
+    return fp[-1]
+
+  np = types.SimpleNamespace(interp=interp, clip=lambda x, lo, hi: min(max(x, lo), hi), sqrt=math.sqrt)
   tree = ast.parse(_read(LONG_PLANNER_PY))
   want = {'J_CRUISE_VALS', 'J_CRUISE_BP', 'A_CRUISE_MIN', 'A_FORCE_DECEL_MIN', 'A_CRUISE_MAX_VALS', 'A_CRUISE_MAX_BP',
           'MORE_AGGRESSIVE_ACCEL_SCALE_BP', 'MORE_AGGRESSIVE_ACCEL_SCALE_V', '_A_TOTAL_MAX_V', '_A_TOTAL_MAX_BP',
