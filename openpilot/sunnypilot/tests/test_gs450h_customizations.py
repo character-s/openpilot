@@ -22,6 +22,7 @@ sunnypilot 本家 `staging-chestnut` は orphan force-push なので、追従は
 
 import ast
 import re
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -535,7 +536,7 @@ def test_pln9_e2e_only_caps_when_decelerating():
   assert 'smooth_value(' not in src, '巡航候補に上流の 1 秒フィルタが入った = 加速の立ち上がりが遅くなる。入れるなら user に確認'
   assert re.search(r'get_cruise_accel\(v_cruise, v_ego, a_cruise_prev, prev_output_a_target, self\.dt,\s*\n\s*personality,', src), \
     '巡航候補の呼び出しが GS の形でない (今の指令からの立ち上げ / personality / カーブ制限のどれかが落ちた)'
-  assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset)' in src, \
+  assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset, a_min)' in src, \
     '巡航候補の目標が旧版テーブルを通っていない / カーブ減速 (PLN-16) が目標に渡っていない'
   # 12-04 追従: 上流 #39307 のカーブ減速 (curve_offset) を e2e に足すと GS の門と噛み合わない。新旧の planner を同じ入力で回すと、
   # lead なしで -0.3 から -2.0 へ 1 フレームで落ち (足した値が E2E_ACCEL_PATH_GATE を割って PLN-11c の床が外れる)、lead ありでは
@@ -548,7 +549,8 @@ def test_pln9_e2e_only_caps_when_decelerating():
     '上流のカーブ減速を呼んでいない (SCC Vision を切るとカーブで何も減速しなくなる)'
   assert 'return min(target, max(target + curve_offset, A_CRUISE_MIN))' in src, \
     'カーブ減速が巡航候補の目標に乗っていない / 深さの床が変わった (-0.3 は user 判断。変えるなら確認)'
-  assert re.search(r"personality, sm\['controlsState'\]\.curvature, curve_offset\)\n", src), '巡航候補の計算にカーブ減速を渡していない'
+  assert re.search(r"personality, sm\['controlsState'\]\.curvature, curve_offset, a_cruise_min\)\n", src), \
+    '巡航候補の計算にカーブ減速を渡していない / forceDecel のときの下限 (上流 #39574) を渡していない'
   # ⚠ ジャーク制限の後 (min の候補) で足すと、PLN-9 の立ち上げ直しと噛み合って指令が鋸歯になる (ハーネスで確認: 追従 +0.2 で 0.45 の段差)
   assert '(self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)' in src, \
     '巡航候補が self.a_cruise でない (カーブ減速を min の所で足すと指令が鋸歯になる。目標 get_cruise_target に乗せること)'
@@ -1031,8 +1033,52 @@ def test_pln5_cruise_decel_floor_survives():
     ここを緩めても追従性能は変わらない。根拠 = archive/probes/_acc_brake_threshold.py
   """
   assert _literal(LONG_PLANNER_PY, 'A_CRUISE_MIN') == -0.3, 'PLN-12 (10-20) で -0.3 (上流は -0.5)'
-  assert re.search(r'np\.clip\(\s*v_cruise\s*-\s*v_ego\s*,\s*A_CRUISE_MIN\s*,', _read(LONG_PLANNER_PY)), \
-    '巡航の減速要求を A_CRUISE_MIN でクリップする行が無い = 定数だけ載っている'
+  ns = _load_cruise_law()
+  tgt = ns['get_cruise_target']
+  # 設定速度を 10km/h 下げただけ / 0 まで下げた: どちらも -0.3 で止まる (深さは挙動で見る。12-08 までは clip の行の文字列を見ていた)
+  assert tgt(20.0 - 2.8, 20.0) == -0.3 and tgt(0.0, 20.0) == -0.3, '巡航の減速要求が A_CRUISE_MIN で止まっていない'
+  # 設定速度まで余裕があれば上限表どおり (72km/h で 0.93)、カーブ減速 (PLN-16) は目標から最大 0.5 引くが -0.3 より下げない
+  assert abs(tgt(30.0, 20.0) - 0.9333) < 1e-3 and abs(tgt(30.0, 20.0, curve_offset=-0.5) - 0.4333) < 1e-3
+  assert tgt(20.1, 20.0, curve_offset=-0.5) == -0.3
+
+
+def _load_cruise_law():
+  """planner を import せず (PC では cereal / acados が無い) 巡航候補の関数と、それが読む定数だけを取り出して実行する。"""
+  import types
+  import numpy as np
+  tree = ast.parse(_read(LONG_PLANNER_PY))
+  want = {'J_CRUISE_VALS', 'J_CRUISE_BP', 'A_CRUISE_MIN', 'A_FORCE_DECEL_MIN', 'A_CRUISE_MAX_VALS', 'A_CRUISE_MAX_BP',
+          'MORE_AGGRESSIVE_ACCEL_SCALE_BP', 'MORE_AGGRESSIVE_ACCEL_SCALE_V', '_A_TOTAL_MAX_V', '_A_TOTAL_MAX_BP',
+          'get_max_accel', 'get_cruise_target', 'get_cruise_accel'}
+  nodes = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in want) or
+           (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in want for t in n.targets))]
+  assert len(nodes) == len(want), '巡航候補の関数 / 定数がモジュール直下に無い'
+  personality = types.SimpleNamespace(aggressive=0, standard=1, relaxed=2, moreAggressive=3)
+  ns = {'np': np, 'log': types.SimpleNamespace(LongitudinalPersonality=personality), 'ACCEL_MAX': 2.0}
+  exec(compile(ast.Module(body=nodes, type_ignores=[]), LONG_PLANNER_PY, 'exec'), ns)
+  return ns
+
+
+def test_force_decel_brakes_harder_than_cruise_floor():
+  """上流 #39574 (12-08 追従): ドライバーが反応しない (forceDecel = 設定速度 0 で止めに行く) ときだけ、巡航候補の下限を -1.2 にする。
+
+  GS の巡航の下限は -0.3 (PLN-12、制動灯に入りにくい深さ)。これが forceDecel にも掛かると、止めに行く減速が -0.3 しか出ない
+  (上流の実測: -0.5 でも 13 m/s からの停止距離が 77m → 171m に伸びた)。前車も e2e の減速も無い道でドライバーが眠ったときの最後の手段。
+  """
+  ns = _load_cruise_law()
+  assert ns['A_FORCE_DECEL_MIN'] == -1.2
+  tgt, law = ns['get_cruise_target'], ns['get_cruise_accel']
+  assert tgt(0.0, 20.0, a_min=ns['A_FORCE_DECEL_MIN']) == -1.2, 'forceDecel の下限が目標に届いていない'
+  # カーブ減速の床 (-0.3) が forceDecel の深さを浅くしない
+  assert tgt(0.0, 20.0, curve_offset=-0.5, a_min=ns['A_FORCE_DECEL_MIN']) == -1.2
+  # ジャーク制限つきで 2 秒以内に -1.2 へ (72km/h では 0.93 m/s^3)
+  a = 0.0
+  for _ in range(40):
+    a = law(0.0, 20.0, a, a, 0.05, a_min=ns['A_FORCE_DECEL_MIN'])
+  assert abs(a - -1.2) < 1e-6, f'forceDecel の減速が 2 秒たっても {a:.2f}'
+  src = _read(LONG_PLANNER_PY)
+  assert re.search(r"a_cruise_min = A_CRUISE_MIN\n\s+if sm\['controlsState'\]\.forceDecel:\n\s+v_cruise = 0\.0\n\s+a_cruise_min = A_FORCE_DECEL_MIN\n", src), \
+    'forceDecel のときだけ下限を替える形でない (ふだんの巡航まで -1.2 になると、設定速度を下げただけでブレーキを踏む = PLN-5)'
 
 
 def test_pln12_shallow_decel_not_deepened_by_compensation():
@@ -1456,7 +1502,7 @@ def test_clock_kick_policy_is_bounded():
   p.reset(0.0)
   fired = [(t, d) for t in range(20, 620) if (d := p.update(float(t), True)) is not None]
   assert [d for _, d in fired] == ['down', 'up', 'down', 'up', 'down', 'up'], fired
-  gaps = [b[0] - a[0] for a, b in zip(fired, fired[1:], strict=False)]
+  gaps = [b[0] - a[0] for a, b in pairwise(fired)]
   assert min(gaps) >= ck.COOLDOWN, gaps
   # 次の走行では数え直す
   p.reset(1000.0)

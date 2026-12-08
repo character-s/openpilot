@@ -38,6 +38,7 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 #   目標 aTarget で測っていたための誤り (GS の carcontroller は目標と実測の差を PID で足すので、指令は目標より深くなる)。
 #   carcontroller 側の GS_SHALLOW_DECEL_FLOOR と同じ値にしておく (浅い要求を補正でこれより深くしない)
 A_CRUISE_MIN = -0.3
+A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 # PLN-1_8 (2026-08-29): e2e の action ヘッドは -2.7 付近で飽和する。route 016 の信号停止では
 # 同じモデルの経路 (modelV2.acceleration) が -3.3 を描いているのに action は -2.67 止まりで、
@@ -126,14 +127,15 @@ def get_max_accel(v_ego, personality=log.LongitudinalPersonality.standard):
   return max_accel
 
 
-def get_cruise_target(v_cruise, v_ego, personality=log.LongitudinalPersonality.standard, curvature=0.0, curve_offset=0.0):
-  """巡航候補の目標 (ジャーク制限の前)。"""
+def get_cruise_target(v_cruise, v_ego, personality=log.LongitudinalPersonality.standard, curvature=0.0, curve_offset=0.0,
+                      a_min=A_CRUISE_MIN):
+  """巡航候補の目標 (ジャーク制限の前)。a_min は上流 #39574: ドライバーが反応しないとき (forceDecel) だけ A_FORCE_DECEL_MIN"""
   max_accel = get_max_accel(v_ego, personality)
   # カーブ中は総加速度 (前後 + 横) で抑える。横加速度は controlsState.curvature (舵角からオフセット補正済み) から
   a_total_max = np.interp(v_ego, _A_TOTAL_MAX_BP, _A_TOTAL_MAX_V)
   a_y = v_ego ** 2 * abs(curvature)
   max_accel = min(max_accel, float(np.sqrt(max(a_total_max ** 2 - a_y ** 2, 0.))))
-  target = float(np.clip(v_cruise - v_ego, A_CRUISE_MIN, max_accel))
+  target = float(np.clip(v_cruise - v_ego, a_min, max_accel))
   # PLN-16: 上流のカーブ減速 (curve_offset = 0 .. -0.5) は目標に乗せる。カーブ減速で下げるのは A_CRUISE_MIN (-0.3) まで
   # (user 12-04「今と同じ -0.3」。上流は床なしで -0.5)。加速中なら加速が最大 0.5 弱まり、設定速度付近やカーブ中
   # (総加速度制限で上限 0) なら -0.3 で止まる。
@@ -144,11 +146,11 @@ def get_cruise_target(v_cruise, v_ego, personality=log.LongitudinalPersonality.s
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, personality=log.LongitudinalPersonality.standard, curvature=0.0,
-                     curve_offset=0.0):
-  # 12-04 追従: 上流 #39266 の 1 秒フィルタ (smooth_value) は入れていない。GS の巡航候補は旧版テーブル + ジャーク制限のまま (PLN-9)。
+                     curve_offset=0.0, a_min=A_CRUISE_MIN):
+  # GS の巡航候補は旧版テーブル + ジャーク制限 (PLN-9)。上流 #39266 の 1 秒フィルタ (smooth_value) は GS では入れず、上流も #39589 (12-05) で外した。
   # 下限の a_target_prev (上流 #39127 = 設定速度を下げたときの遅れ取り) は上流どおり。GS は呼び出し側で a_cruise_prev を今の指令に
   # 寄せている (下の PLN-9) ので、SCC / SLA が指令を書き換えない限り値は今までと変わらない
-  target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset)
+  target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset, a_min)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
@@ -205,8 +207,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     personality = sm['selfdriveState'].personality
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
+    a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
+      a_cruise_min = A_FORCE_DECEL_MIN
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
 
@@ -321,7 +325,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # ⚠ self.mpc.source は上の mpc.update() で上書きされるので、前回の選択は self.last_plan_source で持つ
     a_cruise_prev = self.a_cruise if self.last_plan_source == LongitudinalPlanSource.cruise else min(self.a_cruise, a_prev)
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, a_cruise_prev, prev_output_a_target, self.dt,
-                                     personality, sm['controlsState'].curvature, curve_offset)
+                                     personality, sm['controlsState'].curvature, curve_offset, a_cruise_min)
     # PLN-11a: 止まれは立ち上げ前の目標で判定する。停止中は指令 (e2e の止まれ) から立ち上げるので self.a_cruise も
     # 0.1 未満にいて、PLN-10 が止まれを外しても巡航候補が止まれを出し続け、PLN-3 の 1.5s の始まりが遅れていた
     # (user 10-20「lead なし発車の反応が前より遅い」)。上流の巡航候補は停止中も上限にいるので止まれを出さない。
@@ -373,7 +377,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
-    longitudinalPlan.hasLead = sm['radarState'].leadOne.present
+    longitudinalPlan.hasLead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
 
