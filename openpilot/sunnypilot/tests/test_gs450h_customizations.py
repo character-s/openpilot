@@ -67,6 +67,9 @@ ALERT_DEBOUNCE_PY = 'openpilot/selfdrive/selfdrived/alert_debounce.py'  # 12-06:
 MODELD_HELPERS_PY = 'openpilot/selfdrive/modeld/helpers.py'
 CHESTNUT_RECOVER_PY = 'openpilot/sunnypilot/modeld_v2/chestnut_recover.py'
 BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
+BLENDFUL_UI_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful.py'  # 上流の描画 (青い中心線)
+BLENDFUL_READOUT_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful_readout.py'  # 12-09: 数字と矢印の表示 (GS 専用の新規ファイル)
+MICI_MODEL_RENDERER_SP_PY = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/model_renderer.py'
 PROCESS_PY = 'openpilot/system/manager/process.py'
 PROCESS_CONFIG_PY = 'openpilot/system/manager/process_config.py'
 MICI_SOFTWARE_PY = 'openpilot/selfdrive/ui/mici/layouts/settings/software.py'
@@ -1105,6 +1108,16 @@ UPSTREAM_CONTRACT = [
     ['chestnut_present'],
     'chestnut が挿さっているかの判定。modeld と UI の両方が使う',
   ),
+  (
+    BLENDFUL_UI_PY,
+    ['BlendfulRenderer', 'BLENDFUL_COLOR'],
+    'GS の Blendful の表示 (blendful_readout.py) が継承する描画クラスと色',
+  ),
+  (
+    BLENDFUL_PY,
+    ['LOOKAHEAD_TIME', 'MIN_LOOKAHEAD'],
+    'GS の Blendful の表示が、寄せ量 [m] を出すのに使う先読みの定数',
+  ),
 ]
 
 
@@ -1153,6 +1166,7 @@ GS_TOUCHED_FILES = [
   CARSTATE_PY, CAR_EVENTS_PY, LONG_PLANNER_PY, SELFDRIVED_PY, CHESTNUT_RECOVER_PY, ALERT_DEBOUNCE_PY,
   'openpilot/selfdrive/controls/lib/lead_creep.py',  # 12-07 PLN-17: 止まった列で前車に付いていく (GS 専用の新規ファイル)
   RESUME_GATE_PY,  # 12-09 PLN-3: 発進の門 (longcontrol.py から出した GS 専用の新規ファイル)
+  BLENDFUL_READOUT_PY, MICI_MODEL_RENDERER_SP_PY,  # 12-09: Blendful の数字と矢印の表示を残す (上流 #2172 が削除)
   PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
@@ -1668,6 +1682,55 @@ def test_blendful_min_speed_survives():
   tests = _read('openpilot/sunnypilot/modeld_v2/tests/test_blendful.py')
   assert 'MIN_SPEED - 0.5' in tests and 'def test_lets_go_before_a_stop' in tests, \
     'Blendful のテストが下限を定数から取っていない / 止まるまでに補正を抜くテストが落ちた'
+
+
+def _class_def(rel: str, cls: str) -> ast.ClassDef:
+  for node in ast.parse(_read(rel), filename=rel).body:
+    if isinstance(node, ast.ClassDef) and node.name == cls:
+      return node
+  pytest.fail(f"{rel} に class {cls} が無い")
+
+
+def _method_args(cls: ast.ClassDef, name: str) -> list[str] | None:
+  for node in cls.body:
+    if isinstance(node, ast.FunctionDef) and node.name == name:
+      return [a.arg for a in node.args.args] + ([f"*{node.args.vararg.arg}"] if node.args.vararg else [])
+  return None
+
+
+def test_blendful_readout_survives():
+  """12-09: 走行画面の上中央に出る Blendful の表示 (寄せている量の数字・向きの矢印・バー) を GS 側に残している。
+  上流は sunnypilot #2172「ui: remove blendful pill」で描画ごと削除した。user「表示は維持したい いまのところ。
+  これを退けて他のを入れてきたら考える」。
+
+  置き方 = blendful_readout.py (GS 専用) が上流の BlendfulRenderer を継承し、mici の ModelRendererSP は import を 1 行差し替えるだけ。
+  ⚠ mici の model_renderer.py は sunnypilot 本家のファイル。追従で本家版に戻ると import が元に戻り、表示が黙って消える。
+  ⚠ 上流が別の形の表示を入れてきたら (下の最後の assert が落ちる)、user に伝えて GS の表示を外すか聞く。
+  """
+  mici = _read(MICI_MODEL_RENDERER_SP_PY)
+  assert 'from openpilot.selfdrive.ui.sunnypilot.onroad.blendful_readout import BlendfulReadoutRenderer as BlendfulRenderer' in mici, \
+    'mici の走行画面が GS の表示つきの描画クラスを使っていない (追従で import が上流版に戻った)。Blendful の数字と矢印が消える'
+  assert 'BlendfulRenderer(rect_relative=True)' in mici, 'mici の走行画面の Blendful 描画の作り方が変わった (表示の位置がずれる)'
+
+  readout = _class_def(BLENDFUL_READOUT_PY, 'BlendfulReadoutRenderer')
+  assert [b.id for b in readout.bases if isinstance(b, ast.Name)] == ['BlendfulRenderer'], '表示のクラスが上流の描画クラスを継承していない'
+  assert _method_args(readout, '_draw_readout') == ['self', 'rect'], '表示を描く処理が消えた'
+  src = _read(BLENDFUL_READOUT_PY)
+  assert 'super().update(renderer, max_idx, *map_args)' in src and 'super().draw(rect)' in src, \
+    '表示のクラスが上流の update / draw を呼んでいない (青い中心線が消える)'
+  assert 'blendful.blendfulCurvature * lookahead ** 2 / 2' in src, '表示する寄せ量の式が変わった (曲率 x 先読み距離^2 / 2 = 横の寄せ量 [m])'
+
+  # 継承の前提: 上流の描画クラスの形。変わると c4 の UI が走行画面に入った瞬間に落ちる
+  base = _class_def(BLENDFUL_UI_PY, 'BlendfulRenderer')
+  assert _method_args(base, 'update') == ['self', 'renderer', 'max_idx', '*map_args'], '上流の BlendfulRenderer.update の引数が変わった'
+  assert _method_args(base, 'draw') == ['self', 'rect'], '上流の BlendfulRenderer.draw の引数が変わった'
+  assert _method_args(base, '_color') == ['self', 'rgb', 'alpha'], '上流の BlendfulRenderer._color が変わった (表示の色と透明度に使う)'
+  base_src = ast.get_source_segment(_read(BLENDFUL_UI_PY), base)
+  for attr in ('self._center_points', 'self._trust', 'self._alpha'):
+    assert attr in base_src, f'上流の BlendfulRenderer から {attr} が消えた (GS の表示が読んでいる)'
+
+  assert 'draw_text' not in _read(BLENDFUL_UI_PY) and 'measure_text' not in _read(BLENDFUL_UI_PY), \
+    '上流が Blendful の描画に文字の表示を入れてきた。GS の表示 (blendful_readout.py) と二重になるので、user に伝えてどちらを残すか聞く'
 
 
 def test_tinygrad_flock_self_contention_fix_survives():
