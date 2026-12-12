@@ -2092,6 +2092,17 @@ def test_pln17_lead_creep_restarts_count_when_lead_is_lost_or_jumps():
   assert not any(_creep_run(mod, frames)[0]), '見失う前に進んだ分を持ち越した'
 
 
+def test_pln17_lead_creep_ignores_far_lead_at_red_light():
+  """12-11 route 1a6 seg18: 赤信号で止まり、交差点の向こうを走り去る車 (18.9m から 4m/s) を lead にして外し、発進 → 運転者がブレーキ。"""
+  mod = _lead_creep()
+  assert not any(_creep_run(mod, _lead_pulls_away(d0=18.9, v=4.0))[0]), '遠くの走り去る車で外した (赤信号でフライングする)'
+  # 境目: 近い前車 (列で詰める形) はこれまでどおり外す。12-07〜12-12 でうまく外れた 18 回は d0 が 10.6m 以下
+  assert any(_creep_run(mod, _lead_pulls_away(d0=10.6, v=1.4))[0]), '近い前車で外さなくなった (列に取り残される)'
+  # 乗り換えで遠くから数え直した場合も同じ (1a6 seg18 は 22.6m -> 18.9m に飛んだ所から数え直した)
+  frames = [(22.6, 0.25, True, 0.0, False, True, False)] * 5 + _lead_pulls_away(d0=18.9, v=4.0)
+  assert not any(_creep_run(mod, frames)[0])
+
+
 def test_pln17_lead_creep_needs_model_stop_mpc_go_no_blinker_and_big_model():
   mod = _lead_creep()
   assert not any(_creep_run(mod, _lead_pulls_away(blink=True))[0]), '右左折待ち (ウインカー中) に外した'
@@ -2130,6 +2141,7 @@ def test_pln17_planner_calls_lead_creep_and_constants_stay_safe():
   assert mod.LEAD_TRAVEL >= 3.0, '133 seg16 は vision の車間が 1.98m まで動く。2m 台に下げると余裕が無い'
   assert mod.LEAD_MIN_V >= 0.3 and mod.LEAD_MOVING_T >= 0.3, '「前車が今も動いている」の条件が緩い (止まった物への乗り換えを通す)'
   assert mod.MAX_V <= 3.0, 'ここを上げると、走行中にモデルの止まれを無視する範囲が広がる'
+  assert mod.LEAD_MAX_D0 <= 12.0, '遠くの前車まで追うと、赤信号で交差点の向こうの車に付いて出る (12-11 route 1a6 seg18)'
   src = _read(LONG_PLANNER_PY)
   pat = (r"if self\.lead_creep\.update\(sm\['radarState'\]\.leadOne, sm\['carState'\], v_ego, sm\['modelV2'\]\.big, " +
          r"output_should_stop_e2e, output_should_stop_mpc\):\n\s+output_should_stop_e2e = False\n" +
