@@ -75,9 +75,12 @@ class BlendfulReadoutRenderer(BlendfulRenderer):
       self._draw_readout(rect)
 
   def _draw_lead(self, rect: rl.Rectangle) -> None:
-    """先行車の距離 [m] と速度 [km/h] を、Blendful の表示と同じ場所・同じ大きさの枠に左右 2 列で出す。"""
-    w, h = 240, 76
+    """先行車の距離 [m] と速度 [km/h] を、Blendful の表示と同じ場所に 1 段で「38 m | 42 km/h」と出す。
+    数字 44・単位 22 の大きさは 2 段だった時のまま、単位を数字の右に下揃えで置く (user 12-14「1 段にしてほしい」)。"""
+    w, h = 320, 60
     x, y = rect.x + (rect.width - w) / 2, rect.y + 10
+    value_y = y + (h - 44) / 2
+    unit_y = value_y + 0.8 * (44 - 22)  # 字の下端 (大きさの約 0.8) を数字と揃える
     rl.draw_rectangle_rounded(rl.Rectangle(x, y, w, h), 0.5, 12, rl.Color(0, 0, 0, 170))
     if self._lead_present:
       speed = self._lead_v.x * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH)
@@ -86,13 +89,15 @@ class BlendfulReadoutRenderer(BlendfulRenderer):
     else:
       cols = (("--", "m"), ("--", "km/h" if ui_state.is_metric else "mph"))
       color = rl.Color(255, 255, 255, 110)
+    gap = 6
     for i, (value, unit) in enumerate(cols):
-      cx = x + w * (0.27 if i == 0 else 0.73)
+      cx = x + w * (0.25 if i == 0 else 0.75)
       value_w = measure_text_cached(self._font, value, 44, 0).x
-      rl.draw_text_ex(self._font, value, rl.Vector2(cx - value_w / 2, y + 6), 44, 0, color)
       unit_w = measure_text_cached(self._font_unit, unit, 22, 0).x
-      rl.draw_text_ex(self._font_unit, unit, rl.Vector2(cx - unit_w / 2, y + 50), 22, 0, rl.Color(255, 255, 255, 150))
-    rl.draw_rectangle(int(x + w / 2 - 1), int(y + 14), 2, int(h - 28), rl.Color(255, 255, 255, 60))
+      left = cx - (value_w + gap + unit_w) / 2
+      rl.draw_text_ex(self._font, value, rl.Vector2(left, value_y), 44, 0, color)
+      rl.draw_text_ex(self._font_unit, unit, rl.Vector2(left + value_w + gap, unit_y), 22, 0, rl.Color(255, 255, 255, 150))
+    rl.draw_rectangle(int(x + w / 2 - 1), int(y + 12), 2, int(h - 24), rl.Color(255, 255, 255, 60))
 
   def _draw_readout(self, rect: rl.Rectangle) -> None:
     pull, trust = self._pull_display.x, self._trust_display.x
