@@ -6,9 +6,17 @@ user 12-09「表示は維持したい いまのところ。これを退けて他
 上流の BlendfulRenderer (青い中心線) を継承し、その上に「中心へ寄せている量 [cm]・寄せる向きの矢印・バー」を足すだけ。
 描画の中身は #2172 の前の blendful.py から動かしたもので、見た目も更新の順も変えていない。
 使うのは mici の ModelRendererSP (import を 1 行差し替えている)。上流が別の形の表示を入れてきたら、user に伝えてこれを外すか聞く。
+
+12-13: 同じ場所に「先行車の距離と速度」も出せるようにした。車間ボタンで Blendful と切り替える (gs_readout_mode.py)。
+  user 12-13: 会社の積車はメーターに前の車との距離と速度が出て便利。12-11 の赤信号のフライング (PLN-17) は、
+  radar が交差点の向こうの車を前車にしていたのが原因で、これが見えていれば動き出す前に気づけた。
+  出すのは planner と同じ radarState.leadOne (距離 dRel [m] と前車の速度 vLead)。前車が居なければ「--」。
 """
+import time
 import numpy as np
 import raylib_nb as rl
+from openpilot.common import gs_readout_mode
+from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -19,6 +27,8 @@ from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 FULL_BAR = 1.0  # m, バーが端まで伸びる寄せ量
+MODE_READ_PERIOD = 0.5  # s, 車間ボタンの切り替えを読みに行く間隔
+LEAD_JUMP = 5.0  # m, 前車の車間がこれ以上飛んだら別の車 = 表示の平滑化をやり直す
 
 
 class BlendfulReadoutRenderer(BlendfulRenderer):
@@ -27,6 +37,12 @@ class BlendfulReadoutRenderer(BlendfulRenderer):
     self._font = gui_app.font(FontWeight.BOLD)
     self._pull_display = FirstOrderFilter(0.0, 0.5, DT_MDL)
     self._trust_display = FirstOrderFilter(0.0, 0.5, DT_MDL)
+    self._font_unit = gui_app.font(FontWeight.SEMI_BOLD)
+    self._mode = gs_readout_mode.read()
+    self._mode_read_t = time.monotonic()
+    self._lead_d = FirstOrderFilter(0.0, 0.3, DT_MDL)
+    self._lead_v = FirstOrderFilter(0.0, 0.5, DT_MDL)
+    self._lead_present = False
 
   def update(self, renderer, max_idx: int, *map_args) -> None:
     super().update(renderer, max_idx, *map_args)
@@ -35,11 +51,48 @@ class BlendfulReadoutRenderer(BlendfulRenderer):
       lookahead = max(ui_state.sm['carState'].vEgo * LOOKAHEAD_TIME, MIN_LOOKAHEAD)
       self._pull_display.update(blendful.blendfulCurvature * lookahead ** 2 / 2)
       self._trust_display.update(self._trust)
+    if ui_state.sm.updated['radarState']:
+      self._update_lead()
+
+  def _update_lead(self) -> None:
+    lead = ui_state.sm['radarState'].leadOne
+    present = ui_state.sm.valid['radarState'] and lead.status
+    if present and (not self._lead_present or abs(lead.dRel - self._lead_d.x) > LEAD_JUMP):
+      self._lead_d.x, self._lead_v.x = lead.dRel, lead.vLead  # 新しい前車は平滑化を挟まずに出す
+    elif present:
+      self._lead_d.update(lead.dRel)
+      self._lead_v.update(lead.vLead)
+    self._lead_present = bool(present)
 
   def draw(self, rect: rl.Rectangle) -> None:
     super().draw(rect)
-    if UIStateSP.lateral_active(ui_state) and self._center_points.size:
+    now = time.monotonic()
+    if now - self._mode_read_t > MODE_READ_PERIOD:
+      self._mode, self._mode_read_t = gs_readout_mode.read(), now
+    if self._mode == gs_readout_mode.LEAD:
+      self._draw_lead(rect)
+    elif UIStateSP.lateral_active(ui_state) and self._center_points.size:
       self._draw_readout(rect)
+
+  def _draw_lead(self, rect: rl.Rectangle) -> None:
+    """先行車の距離 [m] と速度 [km/h] を、Blendful の表示と同じ場所・同じ大きさの枠に左右 2 列で出す。"""
+    w, h = 240, 76
+    x, y = rect.x + (rect.width - w) / 2, rect.y + 10
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, w, h), 0.5, 12, rl.Color(0, 0, 0, 170))
+    if self._lead_present:
+      speed = self._lead_v.x * (CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH)
+      cols = ((f"{max(self._lead_d.x, 0.0):.0f}", "m"), (f"{max(speed, 0.0):.0f}", "km/h" if ui_state.is_metric else "mph"))
+      color = rl.Color(255, 255, 255, 255)
+    else:
+      cols = (("--", "m"), ("--", "km/h" if ui_state.is_metric else "mph"))
+      color = rl.Color(255, 255, 255, 110)
+    for i, (value, unit) in enumerate(cols):
+      cx = x + w * (0.27 if i == 0 else 0.73)
+      value_w = measure_text_cached(self._font, value, 44, 0).x
+      rl.draw_text_ex(self._font, value, rl.Vector2(cx - value_w / 2, y + 6), 44, 0, color)
+      unit_w = measure_text_cached(self._font_unit, unit, 22, 0).x
+      rl.draw_text_ex(self._font_unit, unit, rl.Vector2(cx - unit_w / 2, y + 50), 22, 0, rl.Color(255, 255, 255, 150))
+    rl.draw_rectangle(int(x + w / 2 - 1), int(y + 14), 2, int(h - 28), rl.Color(255, 255, 255, 60))
 
   def _draw_readout(self, rect: rl.Rectangle) -> None:
     pull, trust = self._pull_display.x, self._trust_display.x

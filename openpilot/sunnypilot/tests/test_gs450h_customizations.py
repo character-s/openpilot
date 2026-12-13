@@ -69,6 +69,7 @@ CHESTNUT_RECOVER_PY = 'openpilot/sunnypilot/modeld_v2/chestnut_recover.py'
 BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
 BLENDFUL_UI_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful.py'  # 上流の描画 (青い中心線)
 BLENDFUL_READOUT_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful_readout.py'  # 12-09: 数字と矢印の表示 (GS 専用の新規ファイル)
+GS_READOUT_MODE_PY = 'openpilot/common/gs_readout_mode.py'  # 12-13: 車間ボタンで表示を Blendful / 先行車に切り替える (GS 専用の新規ファイル)
 MICI_MODEL_RENDERER_SP_PY = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/model_renderer.py'
 PROCESS_PY = 'openpilot/system/manager/process.py'
 PROCESS_CONFIG_PY = 'openpilot/system/manager/process_config.py'
@@ -694,7 +695,8 @@ def test_more_aggressive_personality_survives():
   assert float(m.group(1)) == 1.0
   assert mpc.count('LongitudinalPersonality.moreAggressive') == 2, 'get_jerk_factor / get_T_FOLLOW の両方に要る'
   assert 'self.params[:,4] = t_follow' in mpc, 't_follow が実行時パラメータで渡っていない = コンパイル済み C を作り直さないと効かない'
-  assert '% len(LONGITUDINAL_PERSONALITY_MAP)' in _read(SELFDRIVED_PY), '車間ボタンの循環が 3 段のまま = moreAggressive に回らない'
+  # 12-13: 車間ボタンは personality を回さなくなった (走行画面の表示の切り替え。test_distance_button_toggles_readout_not_personality)。
+  #   moreAggressive は設定画面の専用ウィジェットで選ぶ (下の 2 つ)
   # 10-15: 設定画面は専用ウィジェット。表示は上から車間の短い順、保存値は enum 番号 (表示 index とは別)
   # 10-19: upstream #39100 に合わせて名前は "following distance" → 12-04: upstream #39218 で "driving personality" に戻った
   assert 'PersonalityToggle("driving personality", "LongitudinalPersonality"' in _read(MICI_TOGGLES_PY), \
@@ -1167,6 +1169,7 @@ GS_TOUCHED_FILES = [
   'openpilot/selfdrive/controls/lib/lead_creep.py',  # 12-07 PLN-17: 止まった列で前車に付いていく (GS 専用の新規ファイル)
   RESUME_GATE_PY,  # 12-09 PLN-3: 発進の門 (longcontrol.py から出した GS 専用の新規ファイル)
   BLENDFUL_READOUT_PY, MICI_MODEL_RENDERER_SP_PY,  # 12-09: Blendful の数字と矢印の表示を残す (上流 #2172 が削除)
+  GS_READOUT_MODE_PY,  # 12-13: 車間ボタンで走行画面の表示を切り替える
   PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
@@ -1731,6 +1734,58 @@ def test_blendful_readout_survives():
 
   assert 'draw_text' not in _read(BLENDFUL_UI_PY) and 'measure_text' not in _read(BLENDFUL_UI_PY), \
     '上流が Blendful の描画に文字の表示を入れてきた。GS の表示 (blendful_readout.py) と二重になるので、user に伝えてどちらを残すか聞く'
+
+
+def _gs_readout_mode(monkeypatch, tmp_path):
+  """gs_readout_mode.py を、openpilot の hardware を偽物に差し替えて読み込む (Windows でも動かすため)。"""
+  import importlib.util
+  import sys
+  import types
+  hw_pkg = types.ModuleType('openpilot.common.hardware')
+  hw_pkg.PC = True
+  hw_mod = types.ModuleType('openpilot.common.hardware.hw')
+  hw_mod.Paths = types.SimpleNamespace(comma_home=lambda: str(tmp_path / 'home'))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.hardware', hw_pkg)
+  monkeypatch.setitem(sys.modules, 'openpilot.common.hardware.hw', hw_mod)
+  monkeypatch.delenv('GS_READOUT_MODE_PATH', raising=False)
+  spec = importlib.util.spec_from_file_location('gs_readout_mode_t', REPO_ROOT / GS_READOUT_MODE_PY)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def test_distance_button_toggles_readout_not_personality(monkeypatch, tmp_path):
+  """12-13 user「more aggressive でしか使わないし車間取りたいほど op が危ういわけではない」
+  「車間ボタンだから Blendful の表示場所にさっきの内容 (先行車の距離と速度) を入れてトグル」。
+
+  車間ボタン (SDSU の FD_BUTTON = gapAdjustCruise) を離したら、personality は変えずに走行画面の上中央の表示を
+  Blendful <-> 先行車で切り替える。selfdrived が小さなファイルに書き、UI (blendful_readout.py) が 0.5 秒ごとに読む
+  (Params のキーを足すと params_keys.h = C++ の作り直しが要るため)。
+  ⚠ 追従で selfdrived が上流版に戻ると、ボタンでまた personality が回る (今の moreAggressive から 1 回で relaxed に飛ぶ)。
+  """
+  src = _read(SELFDRIVED_PY)
+  m = re.search(r"if any\(not be\.pressed and be\.type == ButtonType\.gapAdjustCruise for be in CS\.buttonEvents\):\n(\s+)(.+)\n", src)
+  assert m, '車間ボタンを見る所が無くなった'
+  assert m.group(2).strip() == 'gs_readout_mode.toggle()', '車間ボタンで表示を切り替えていない (上流版に戻って personality を回している?)'
+  assert "self.params.put('LongitudinalPersonality'" not in src, 'selfdrived が personality を書いている = 車間ボタンでまた回る'
+  assert 'from openpilot.common import gs_readout_mode' in src
+
+  mod = _gs_readout_mode(monkeypatch, tmp_path)
+  assert mod.read() == mod.BLENDFUL, 'ファイルが無いときは Blendful (これまでどおり)'
+  assert mod.toggle() == mod.LEAD and mod.read() == mod.LEAD
+  assert mod.toggle() == mod.BLENDFUL and mod.read() == mod.BLENDFUL
+  (tmp_path / 'home' / 'gs_readout_mode').write_text('garbage')
+  assert mod.read() == mod.BLENDFUL, '読めない中身は Blendful'
+  monkeypatch.setenv('GS_READOUT_MODE_PATH', str(tmp_path / 'file_not_dir' / 'x'))
+  (tmp_path / 'file_not_dir').write_text('')
+  mod.toggle()  # 書けなくても例外を出さない (selfdrived を止めない)
+
+  ui = _read(BLENDFUL_READOUT_PY)
+  readout = _class_def(BLENDFUL_READOUT_PY, 'BlendfulReadoutRenderer')
+  assert _method_args(readout, '_draw_lead') == ['self', 'rect'], '先行車の表示を描く処理が消えた'
+  assert 'gs_readout_mode.read()' in ui and 'self._mode == gs_readout_mode.LEAD' in ui, 'UI が車間ボタンの切り替えを読んでいない'
+  assert "ui_state.sm['radarState'].leadOne" in ui and 'lead.dRel' in ui and 'lead.vLead' in ui, \
+    '先行車の表示が planner と同じ radarState.leadOne の距離・速度を見ていない'
 
 
 def test_tinygrad_flock_self_contention_fix_survives():

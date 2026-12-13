@@ -33,6 +33,7 @@ from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.con
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.selfdrive.selfdrived.alert_debounce import BIG_MODEL_WARMUP, LocalizationDebounce, comm_issue_event  # GS450h
+from openpilot.common import gs_readout_mode  # GS450h: 車間ボタンで走行画面の表示を切り替える
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -566,14 +567,10 @@ class SelfdriveD:
     if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
       self.events.remove(EventName.canBusMissing)
 
-    # Decrement personality on distance button press
-    if self.CP.openpilotLongitudinalControl:
-      if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
-        # GS450h: moreAggressive (@3) を足したので段数は enum から取る。押すたびに relaxed → standard → aggressive
-        #   → moreAggressive → relaxed と詰める向きに回る。
-        self.personality = (self.personality - 1) % len(LONGITUDINAL_PERSONALITY_MAP)
-        self.params.put('LongitudinalPersonality', self.personality)
-        self.events.add(EventName.personalityChanged)
+    # GS450h: 車間ボタンは personality を回さず、走行画面の上中央の表示 (Blendful / 先行車の距離・速度) を切り替える
+    #   (user 12-13。personality は設定画面で変える。経緯は gs_readout_mode.py)
+    if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
+      gs_readout_mode.toggle()
 
     self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric)
 
