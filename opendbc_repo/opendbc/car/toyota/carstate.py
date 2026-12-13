@@ -47,6 +47,7 @@ class CarState(CarStateBase, CarStateExt):
 
     self.lkas_button = 0
     self.distance_button = 0
+    self.gs_lka_button = 0  # GS450h: bus1 0x160 の LKA スイッチ
 
     self.pcm_follow_distance = 0
 
@@ -214,6 +215,14 @@ class CarState(CarStateBase, CarStateExt):
 
       buttonEvents += create_button_events(self.distance_button, prev_distance_button, {1: ButtonType.gapAdjustCruise})
 
+    # GS450h: LKA スイッチは bus1 の 0x160 byte4 bit7 に出る (上流は TSS2 の LKAS_HUD だけ読む)。
+    #   MADS が反応する lkas ではなく、どこも使っていない altButton2 として出し、走行画面の表示の切り替えに使う
+    #   (user 12-13「車間じゃなくて lka を表示切り替えに。車間は車の画面の車間選択も動くから」)
+    if Bus.alt in can_parsers:
+      prev_gs_lka_button = self.gs_lka_button
+      self.gs_lka_button = can_parsers[Bus.alt].vl["GS_STEERING_SW"]["LKA_BUTTON"]
+      buttonEvents += create_button_events(self.gs_lka_button, prev_gs_lka_button, {1: ButtonType.altButton2})
+
     ret.buttonEvents = buttonEvents
 
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
@@ -238,7 +247,11 @@ class CarState(CarStateBase, CarStateExt):
       ("RSA2", 0),
     ]
 
-    return {
+    parsers = {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, 0),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [] + cam_messages, 2),
     }
+    # GS450h: bus1 の LKA スイッチ (0x160) だけを読む。nan = 受信チェックの対象外 (途切れても canValid を落とさない)
+    if CP.carFingerprint == CAR.LEXUS_GS_F and CP_SP.flags & ToyotaFlagsSP.SMART_DSU.value:
+      parsers[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.pt], [("GS_STEERING_SW", float('nan'))], 1)
+    return parsers

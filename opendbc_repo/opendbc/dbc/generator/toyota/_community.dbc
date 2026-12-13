@@ -35,6 +35,10 @@ BO_ 767 SDSU: 8 XXX
  SG_ FD_BUTTON : 16|1@0+ (1,0) [0|1] "" XXX
  SG_ STATE : 23|4@0+ (1,0) [0|15] "" XXX
 
+BO_ 352 GS_STEERING_SW: 8 XXX
+ SG_ LKA_BUTTON : 39|1@0+ (1,0) [0|1] "" XXX
+
+CM_ "BO_ GS_STEERING_SW: GS450h: seen on bus 1 (DSU side) at ~14 Hz. byte 4 bit 7 pulses for ~0.13 s per press of the LKA steering switch (route 1b1, 12-13). byte 7 is a sum-type checksum (not checked here)";
 CM_ "BO_ SDSU: The sDSU is a modified DSU for use in TSS-P Toyotas. Learn more: https://github.com/RetroPilot/ocelot/tree/main/firmware/smart_dsu";
 CM_ SG_ 767 FD_BUTTON "The follow distance button signal as forwarded by the sdsu. GS450h: the GS sdsu firmware (IS v13.25 based) sends it in byte 2 bit 0 (byte 0 is the version 0x01), upstream reads byte 0 bit 7";
 

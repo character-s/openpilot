@@ -70,7 +70,7 @@ BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
 BLENDFUL_UI_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful.py'  # 上流の描画 (青い中心線)
 TOYOTA_COMMUNITY_DBC = 'opendbc_repo/opendbc/dbc/generator/toyota/_community.dbc'  # 12-13: SDSU の車間ボタンの位置
 BLENDFUL_READOUT_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful_readout.py'  # 12-09: 数字と矢印の表示 (GS 専用の新規ファイル)
-GS_READOUT_MODE_PY = 'openpilot/common/gs_readout_mode.py'  # 12-13: 車間ボタンで表示を Blendful / 先行車に切り替える (GS 専用の新規ファイル)
+GS_READOUT_MODE_PY = 'openpilot/common/gs_readout_mode.py'  # 12-13: LKA スイッチで表示を Blendful / 先行車に切り替える (GS 専用の新規ファイル)
 MICI_MODEL_RENDERER_SP_PY = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/model_renderer.py'
 PROCESS_PY = 'openpilot/system/manager/process.py'
 PROCESS_CONFIG_PY = 'openpilot/system/manager/process_config.py'
@@ -1171,7 +1171,7 @@ GS_TOUCHED_FILES = [
   'openpilot/selfdrive/controls/lib/lead_creep.py',  # 12-07 PLN-17: 止まった列で前車に付いていく (GS 専用の新規ファイル)
   RESUME_GATE_PY,  # 12-09 PLN-3: 発進の門 (longcontrol.py から出した GS 専用の新規ファイル)
   BLENDFUL_READOUT_PY, MICI_MODEL_RENDERER_SP_PY,  # 12-09: Blendful の数字と矢印の表示を残す (上流 #2172 が削除)
-  GS_READOUT_MODE_PY,  # 12-13: 車間ボタンで走行画面の表示を切り替える
+  GS_READOUT_MODE_PY,  # 12-13: LKA スイッチで走行画面の表示を切り替える
   PROCESS_PY, PROCESS_CONFIG_PY,
   MICI_SOFTWARE_PY, MICI_BUTTON_PY, TG_SYSTEM_PY, TG_USB_PY,
 ]
@@ -1760,15 +1760,18 @@ def test_distance_button_toggles_readout_not_personality(monkeypatch, tmp_path):
   """12-13 user「more aggressive でしか使わないし車間取りたいほど op が危ういわけではない」
   「車間ボタンだから Blendful の表示場所にさっきの内容 (先行車の距離と速度) を入れてトグル」。
 
-  車間ボタン (SDSU の FD_BUTTON = gapAdjustCruise) を離したら、personality は変えずに走行画面の上中央の表示を
-  Blendful <-> 先行車で切り替える。selfdrived が小さなファイルに書き、UI (blendful_readout.py) が 0.5 秒ごとに読む
+  同日「車間じゃなくて lka を表示切り替えに。車間は車の画面の車間選択も動くから」。
+  LKA スイッチ (bus1 0x160 byte4 bit7、carstate が altButton2 で出す) を離したら走行画面の上中央の表示を
+  Blendful <-> 先行車で切り替える。車間ボタン (gapAdjustCruise) は何もしない (personality も回さない)。
+  selfdrived が小さなファイルに書き、UI (blendful_readout.py) が 0.5 秒ごとに読む
   (Params のキーを足すと params_keys.h = C++ の作り直しが要るため)。
   ⚠ 追従で selfdrived が上流版に戻ると、ボタンでまた personality が回る (今の moreAggressive から 1 回で relaxed に飛ぶ)。
   """
   src = _read(SELFDRIVED_PY)
-  m = re.search(r"if any\(not be\.pressed and be\.type == ButtonType\.gapAdjustCruise for be in CS\.buttonEvents\):\n(\s+)(.+)\n", src)
-  assert m, '車間ボタンを見る所が無くなった'
-  assert m.group(2).strip() == 'gs_readout_mode.toggle()', '車間ボタンで表示を切り替えていない (上流版に戻って personality を回している?)'
+  m = re.search(r"if any\(not be\.pressed and be\.type == ButtonType\.altButton2 for be in CS\.buttonEvents\):\n(\s+)(.+)\n", src)
+  assert m, 'LKA スイッチ (altButton2) を見る所が無くなった'
+  assert m.group(2).strip() == 'gs_readout_mode.toggle()', 'LKA スイッチで表示を切り替えていない'
+  assert 'ButtonType.gapAdjustCruise' not in src, '車間ボタンを何かに使っている (上流版に戻って personality を回している?)'
   assert "self.params.put('LongitudinalPersonality'" not in src, 'selfdrived が personality を書いている = 車間ボタンでまた回る'
   assert 'from openpilot.common import gs_readout_mode' in src
 
@@ -1785,7 +1788,7 @@ def test_distance_button_toggles_readout_not_personality(monkeypatch, tmp_path):
   ui = _read(BLENDFUL_READOUT_PY)
   readout = _class_def(BLENDFUL_READOUT_PY, 'BlendfulReadoutRenderer')
   assert _method_args(readout, '_draw_lead') == ['self', 'rect'], '先行車の表示を描く処理が消えた'
-  assert 'gs_readout_mode.read()' in ui and 'self._mode == gs_readout_mode.LEAD' in ui, 'UI が車間ボタンの切り替えを読んでいない'
+  assert 'gs_readout_mode.read()' in ui and 'self._mode == gs_readout_mode.LEAD' in ui, 'UI が LKA スイッチの切り替えを読んでいない'
   assert "ui_state.sm['radarState'].leadOne" in ui and 'lead.dRel' in ui and 'lead.vLead' in ui, \
     '先行車の表示が planner と同じ radarState.leadOne の距離・速度を見ていない'
 
@@ -2316,3 +2319,18 @@ def test_sdsu_distance_button_reads_byte2_bit0():
   src = _read(TOYOTA_COMMUNITY_DBC)
   assert 'SG_ FD_BUTTON : 16|1@0+' in src
   assert 'SG_ FD_BUTTON : 7|1@0+' not in src
+
+
+def test_gs_lka_switch_read_from_bus1_as_alt_button():
+  """12-13: GS の LKA スイッチは bus1 の 0x160 byte4 bit7 に出る (route 1b1 で 車間→LKA→車間 の連打と一致、user 確認)。
+  上流は TSS2 の LKAS_HUD しか読まないので GS では無反応だった。MADS (mads.py) が反応する lkas ではなく、
+  どこも使っていない altButton2 として出す。bus1 の parser は nan = 受信チェックの対象外 (0x160 が途切れても canValid を落とさない)。"""
+  dbc = _read(TOYOTA_COMMUNITY_DBC)
+  assert 'BO_ 352 GS_STEERING_SW: 8 XXX' in dbc and 'SG_ LKA_BUTTON : 39|1@0+' in dbc
+  cs = _read(CARSTATE_PY)
+  assert 'parsers[Bus.alt] = CANParser(DBC[CP.carFingerprint][Bus.pt], [("GS_STEERING_SW", float(\'nan\'))], 1)' in cs, \
+    'bus1 の parser が無い / nan でない (途切れると op が切れる)'
+  assert 'CP.carFingerprint == CAR.LEXUS_GS_F and CP_SP.flags & ToyotaFlagsSP.SMART_DSU.value' in cs
+  assert '{1: ButtonType.altButton2}' in cs and 'ButtonType.lkas}' not in cs.split('GS_STEERING_SW')[1], \
+    'LKA スイッチを lkas で出している = MADS の横が ON/OFF してしまう'
+  assert 'ButtonType.altButton2' not in _read('openpilot/sunnypilot/mads/mads.py')

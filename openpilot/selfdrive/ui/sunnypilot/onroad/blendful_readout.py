@@ -7,7 +7,7 @@ user 12-09「表示は維持したい いまのところ。これを退けて他
 描画の中身は #2172 の前の blendful.py から動かしたもので、見た目も更新の順も変えていない。
 使うのは mici の ModelRendererSP (import を 1 行差し替えている)。上流が別の形の表示を入れてきたら、user に伝えてこれを外すか聞く。
 
-12-13: 同じ場所に「先行車の距離と速度」も出せるようにした。車間ボタンで Blendful と切り替える (gs_readout_mode.py)。
+12-13: 同じ場所に「先行車の距離と速度」も出せるようにした。LKA スイッチで Blendful と切り替える (gs_readout_mode.py)。
   user 12-13: 会社の積車はメーターに前の車との距離と速度が出て便利。12-11 の赤信号のフライング (PLN-17) は、
   radar が交差点の向こうの車を前車にしていたのが原因で、これが見えていれば動き出す前に気づけた。
   出すのは planner と同じ radarState.leadOne (距離 dRel [m] と前車の速度 vLead)。前車が居なければ「--」。
@@ -27,7 +27,7 @@ from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 FULL_BAR = 1.0  # m, バーが端まで伸びる寄せ量
-MODE_READ_PERIOD = 0.5  # s, 車間ボタンの切り替えを読みに行く間隔
+MODE_READ_PERIOD = 0.5  # s, LKA スイッチの切り替えを読みに行く間隔
 LEAD_JUMP = 5.0  # m, 前車の車間がこれ以上飛んだら別の車 = 表示の平滑化をやり直す
 
 

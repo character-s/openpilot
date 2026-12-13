@@ -567,9 +567,10 @@ class SelfdriveD:
     if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
       self.events.remove(EventName.canBusMissing)
 
-    # GS450h: 車間ボタンは personality を回さず、走行画面の上中央の表示 (Blendful / 先行車の距離・速度) を切り替える
-    #   (user 12-13。personality は設定画面で変える。経緯は gs_readout_mode.py)
-    if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
+    # GS450h: 車間ボタンは何もしない (personality は設定画面で変える。押すと車の画面の車間選択も動くため表示にも使わない)。
+    #   LKA スイッチ (carstate が altButton2 で出す) で走行画面の上中央の表示 (Blendful / 先行車の距離・速度) を切り替える
+    #   (user 12-13。経緯は gs_readout_mode.py)
+    if any(not be.pressed and be.type == ButtonType.altButton2 for be in CS.buttonEvents):
       gs_readout_mode.toggle()
 
     self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric)
