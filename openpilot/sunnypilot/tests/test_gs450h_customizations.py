@@ -68,6 +68,7 @@ MODELD_HELPERS_PY = 'openpilot/selfdrive/modeld/helpers.py'
 CHESTNUT_RECOVER_PY = 'openpilot/sunnypilot/modeld_v2/chestnut_recover.py'
 BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
 BLENDFUL_UI_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful.py'  # 上流の描画 (青い中心線)
+TOYOTA_COMMUNITY_DBC = 'opendbc_repo/opendbc/dbc/generator/toyota/_community.dbc'  # 12-13: SDSU の車間ボタンの位置
 BLENDFUL_READOUT_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful_readout.py'  # 12-09: 数字と矢印の表示 (GS 専用の新規ファイル)
 GS_READOUT_MODE_PY = 'openpilot/common/gs_readout_mode.py'  # 12-13: 車間ボタンで表示を Blendful / 先行車に切り替える (GS 専用の新規ファイル)
 MICI_MODEL_RENDERER_SP_PY = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/model_renderer.py'
@@ -1153,6 +1154,7 @@ def test_no_leftover_reference_to_removed_gs_helpers(name):
 # ===========================================================================
 
 GS_TOUCHED_FILES = [
+  TOYOTA_COMMUNITY_DBC,
   VALUES_PY, INTERFACE_PY, CARCONTROLLER_PY,
   LONGCONTROL_PY, DRIVE_HELPERS_PY, LONG_MPC_PY,
   MODELD_PY, NNLC_PY, TORQUE_EXT_BASE_PY,
@@ -2304,3 +2306,13 @@ def test_readout_lead_fields_exist_in_schema():
   used = set(re.findall(r'\blead\.(\w+)', _read(BLENDFUL_READOUT_PY)))
   assert used and used <= fields, used - fields
   assert 'lead.present' in _read(BLENDFUL_READOUT_PY)
+
+
+def test_sdsu_distance_button_reads_byte2_bit0():
+  """12-13: 車間ボタンが c4 に届かなかった。GS の sdsu ファーム (IS v13.25 系) は 0x2FF の byte2 bit0 で
+  ボタンを送る (byte0 は VERSION 0x01 固定) のに、上流の DBC は byte0 bit7 を読んでいた。
+  route 1ae の rlog で byte2 bit0 に押した記録 108 回・byte0 bit7 は 0 回。追従で DBC が上流に戻ると
+  また UI-7 (車間ボタンで表示の切り替え) が効かなくなる。"""
+  src = _read(TOYOTA_COMMUNITY_DBC)
+  assert 'SG_ FD_BUTTON : 16|1@0+' in src
+  assert 'SG_ FD_BUTTON : 7|1@0+' not in src
