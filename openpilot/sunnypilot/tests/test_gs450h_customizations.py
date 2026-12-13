@@ -2290,3 +2290,17 @@ def test_more_aggressive_personality_values_behave():
   assert all(max_accel(0.0, x) == 1.6 for x in (p.relaxed, p.standard, p.aggressive, p.moreAggressive)), '停止時の加速上限が 1.6 でない'
   assert abs(max_accel(30.0, p.standard) - 0.7333) < 1e-3 and abs(max_accel(30.0, p.moreAggressive) - 0.88) < 1e-3, \
     '108km/h の加速上限が変わった (標準 0.73、moreAggressive はその 1.2 倍 = 0.88)'
+
+
+def test_readout_lead_fields_exist_in_schema():
+  """12-13: UI-7 の初版が radarState.leadOne の `status` (今の schema では `present`) を読んで、
+  走り出した瞬間に UI が落ちた (engage 不可 = processNotRunning)。PC の文字列テストでは通ってしまうので、
+  blendful_readout.py が lead から読む項目が log.capnp の LeadData に全部あることを確かめる。"""
+  import re
+  capnp = _read('openpilot/cereal/log.capnp')
+  body = capnp[capnp.index('struct LeadData {'):]
+  body = body[:body.index('deprecated :group')]
+  fields = set(re.findall(r'^\s*(\w+)\s+@\d+', body, re.M))
+  used = set(re.findall(r'\blead\.(\w+)', _read(BLENDFUL_READOUT_PY)))
+  assert used and used <= fields, used - fields
+  assert 'lead.present' in _read(BLENDFUL_READOUT_PY)

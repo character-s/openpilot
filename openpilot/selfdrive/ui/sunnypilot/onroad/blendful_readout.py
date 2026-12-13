@@ -56,7 +56,7 @@ class BlendfulReadoutRenderer(BlendfulRenderer):
 
   def _update_lead(self) -> None:
     lead = ui_state.sm['radarState'].leadOne
-    present = ui_state.sm.valid['radarState'] and lead.status
+    present = ui_state.sm.valid['radarState'] and lead.present
     if present and (not self._lead_present or abs(lead.dRel - self._lead_d.x) > LEAD_JUMP):
       self._lead_d.x, self._lead_v.x = lead.dRel, lead.vLead  # 新しい前車は平滑化を挟まずに出す
     elif present:
