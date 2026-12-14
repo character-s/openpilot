@@ -406,6 +406,7 @@ typedef struct {
   bool toyota_alt_brake;
   bool toyota_stock_longitudinal;
   bool toyota_lta;
+  bool toyota_enhanced_bsm;
   bool toyota_raised_steer_limits;    // GS450h (LEXUS_GS_F Stage 1): raised torque steering limits (mirrors CarControllerParams)
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
 

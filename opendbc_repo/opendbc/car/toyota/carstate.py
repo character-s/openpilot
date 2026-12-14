@@ -234,6 +234,7 @@ class CarState(CarStateBase, CarStateExt):
     pt_messages = [
       ("BLINKERS_STATE", float('nan')),
     ]
+    CarStateExt.get_parser(CP, CP_SP, pt_messages)
 
     # GS smartDSU は PRE_COLLISION(0x283) を active時~32Hz / idle時~2Hz で切替送信する。
     # 起動直後の高レート標本で 0.31s timeout を学習しがちなのを防ぐ。freq=10 は実送信10Hzを
