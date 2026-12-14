@@ -74,11 +74,13 @@ class LongControl:
       output_accel = self.last_output_accel
       if output_accel > self.CP.stopAccel:
         output_accel = min(output_accel, 0.0)
-        # GS450h: 止まっていれば保持力まで速く (5.0)、動いている間は穏やかに (0.3) 深める。上流は一律 1.0。
+        # GS450h: 止まっていれば保持力まで速く (5.0)、動いている間は穏やかに (0.15) 深める。上流は一律 1.0。
         # - 停止中 (07-07): 0.2 だと stopAccel -2.0 まで 10 秒かかり creep で車が動く。5.0 なら 0.4 秒
         # - 走行中 (10-19 user 判断): 1.0 は止まる瞬間に指令が -0.96 まで深まってカックンとなる。0.3 は -0.61 付近で、
         #   代わりに中央値で +3cm / +0.2 秒 (7 走行 54 停止、_e2e_accel_ceiling.py --ramp)
-        decel_rate = 5.0 if CS.standstill else 0.3
+        # - 走行中 (12-14 user 判断「距離は取れているのでもっとスムーズに」): 0.3 -> 0.15。9 走行 127 停止の試算で
+        #   止まる瞬間の指令 -0.68 -> -0.59 (p10 -0.75 -> -0.67)、代わりに +1cm / +0.06 秒 (突入は 0.39 m/s・指令 -0.49 が中央値)
+        decel_rate = 5.0 if CS.standstill else 0.15
         output_accel -= decel_rate * DT_CTRL  # m/s^2/s while trying to stop
       self.reset()
 

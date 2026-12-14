@@ -617,7 +617,8 @@ def test_pln1_5_stop_threshold_survives():
 
 
 def test_stopping_ramp_rates_survive():
-  """stopping 状態でブレーキを詰める速度。standstill は GS 独自 (5.0)、走行中は 0.3 (10-19、user「毎回カックンしなくてよい」)。
+  """stopping 状態でブレーキを詰める速度。standstill は GS 独自 (5.0)、走行中は 0.15
+  (10-19 に 1.0 -> 0.3、user「毎回カックンしなくてよい」。12-14 に 0.3 -> 0.15、user「距離は取れているのでもっとスムーズに」)。
 
   ⚠ 上流はここを `output_accel -= 1.0 * DT_CTRL` の 1 行で書くので、追従のたびに
   standstill 分岐ごと消えやすい。消えるとホールド力が育たずクリープで動く (2026-07-07 の症状)。
@@ -630,10 +631,14 @@ def test_stopping_ramp_rates_survive():
   # (止まる瞬間の指令が -0.96 まで深まるのがカックンの正体)。7 route / 54 停止で中央値 +3cm / +0.2s
   out = [lc.update(True, _car_state(1.0, standstill=False), 0.0, True, limits) for _ in range(100)]
   assert lc.long_control_state == 'stopping'
-  assert abs(out[-1] - -0.3) < 0.01, f'走行中に止まれが立って 1 秒後の指令が {out[-1]:.2f} (10-19 から 0.3 m/s^2/s で深める)'
+  # 12-14: 0.3 -> 0.15 (9 route / 127 停止の試算で止まる瞬間の指令 -0.68 -> -0.59、+1cm / +0.06s)
+  assert abs(out[-1] - -0.15) < 0.01, f'走行中に止まれが立って 1 秒後の指令が {out[-1]:.2f} (12-14 から 0.15 m/s^2/s で深める)'
   # 止まったら 5.0 m/s^2/s で保持力 (stopAccel -2.0) まで詰め、そこで止まる
+  start = out[-1]
   out = [lc.update(True, _car_state(0.0), 0.0, True, limits) for _ in range(60)]
-  assert out[9] < -0.75, f'停止して 0.1 秒後の指令が {out[9]:.2f} = 保持力が育つのが遅い (GS は 5.0 m/s^2/s。上流の 1.0 だとクリープで動く)'
+  # 開始値 (走行中側の値で変わる) から 10 フレームで 0.45 以上深まること = 4.5 m/s^2/s 超 (上流の 1.0 なら 0.1 しか深まらない)
+  assert out[9] < start - 0.45, (f'停止して 0.1 秒後の指令が {out[9]:.2f} (開始 {start:.2f}) = 保持力が育つのが遅い ' +
+                                 '(GS は 5.0 m/s^2/s。上流の 1.0 だとクリープで動く)')
   assert -2.06 <= out[-1] <= -2.0, f'保持力が {out[-1]:.2f} で止まった (stopAccel -2.0 のはず)'
 
 
