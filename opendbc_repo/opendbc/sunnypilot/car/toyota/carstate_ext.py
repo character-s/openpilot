@@ -175,6 +175,8 @@ class CarStateExt:
 
     if self.CP_SP.flags & ToyotaFlagsSP.ENHANCED_BSM:
       left_blindspot, right_blindspot = self.enhanced_bsm.update(cp)
+      if self.CP.carFingerprint == "LEXUS_GS_F":  # GS450h (JDM RHD): 0x41 answers for the right side, 0x42 for the left
+        left_blindspot, right_blindspot = right_blindspot, left_blindspot
       ret.leftBlindspot |= left_blindspot
       ret.rightBlindspot |= right_blindspot
 

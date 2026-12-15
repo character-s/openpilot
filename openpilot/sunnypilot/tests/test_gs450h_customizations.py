@@ -69,6 +69,8 @@ CHESTNUT_RECOVER_PY = 'openpilot/sunnypilot/modeld_v2/chestnut_recover.py'
 BLENDFUL_PY = 'openpilot/sunnypilot/modeld_v2/blendful.py'
 BLENDFUL_UI_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful.py'  # 上流の描画 (青い中心線)
 TOYOTA_COMMUNITY_DBC = 'opendbc_repo/opendbc/dbc/generator/toyota/_community.dbc'  # 12-13: SDSU の車間ボタンの位置
+TOYOTA_CARSTATE_EXT_PY = 'opendbc_repo/opendbc/sunnypilot/car/toyota/carstate_ext.py'  # 12-15: Enhanced BSM の左右
+TOYOTA_ENHANCED_BSM_PY = 'opendbc_repo/opendbc/sunnypilot/car/toyota/enhanced_bsm.py'
 BLENDFUL_READOUT_PY = 'openpilot/selfdrive/ui/sunnypilot/onroad/blendful_readout.py'  # 12-09: 数字と矢印の表示 (GS 専用の新規ファイル)
 GS_READOUT_MODE_PY = 'openpilot/common/gs_readout_mode.py'  # 12-13: LKA スイッチで表示を Blendful / 先行車に切り替える (GS 専用の新規ファイル)
 MICI_MODEL_RENDERER_SP_PY = 'openpilot/selfdrive/ui/sunnypilot/mici/onroad/model_renderer.py'
@@ -2339,3 +2341,19 @@ def test_gs_lka_switch_read_from_bus1_as_alt_button():
   assert '{1: ButtonType.altButton2}' in cs and 'ButtonType.lkas}' not in cs.split('GS_STEERING_SW')[1], \
     'LKA スイッチを lkas で出している = MADS の横が ON/OFF してしまう'
   assert 'ButtonType.altButton2' not in _read('openpilot/sunnypilot/mads/mads.py')
+
+
+def test_gs_enhanced_bsm_sides_swapped():
+  """12-15: Enhanced BSM (上流 #2069) は 0x41 を左・0x42 を右として出すが、GS (日本の右ハンドル) では
+  左右が逆に出た (user「bsm動いてるけど左右逆」)。0x41 / 0x42 は左右ではなく運転席側 / 助手席側らしい。
+  GS だけ carState に入れる前に入れ替える。上流が右ハンドルの扱いを入れたら二重に入れ替わるので外す。"""
+  bsm = _read(TOYOTA_ENHANCED_BSM_PY)
+  assert 'LEFT_SIDE = 0x41' in bsm and 'RIGHT_SIDE = 0x42' in bsm, '上流が左右の番号を変えた = GS の入れ替えが要るか見直す'
+  assert 'return self._hold[LEFT_SIDE] > 0, self._hold[RIGHT_SIDE] > 0' in bsm
+  ext = _read(TOYOTA_CARSTATE_EXT_PY)
+  i = ext.index('left_blindspot, right_blindspot = self.enhanced_bsm.update(cp)')
+  tail = ext[i:i + 400]
+  assert 'if self.CP.carFingerprint == "LEXUS_GS_F":' in tail
+  assert 'left_blindspot, right_blindspot = right_blindspot, left_blindspot' in tail
+  assert tail.index('right_blindspot, left_blindspot') < tail.index('ret.leftBlindspot |= left_blindspot'), '入れ替えが carState に入れた後にある'
+  assert 'LEXUS_GS_F = PlatformConfig(' in _read('opendbc_repo/opendbc/car/toyota/values.py'), '車名の文字列が変わった = 比べている名前が合わない'
