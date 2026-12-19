@@ -743,20 +743,20 @@ def test_every_personality_switch_handles_more_aggressive():
   assert not missing, f'moreAggressive の分岐が足りない (plannerd などが NotImplementedError で落ちる): {missing}'
 
 
-def test_pln9_e2e_only_caps_when_decelerating():
-  """PLN-9 (10-19 user 判断「B」): e2e は減速・停止したい場面だけ min の候補。加速は旧版テーブルの巡航候補で決める。
+def test_cruise_candidate_gs_table_and_e2e_always_candidate():
+  """巡航候補は旧版の速度別テーブル + ジャーク制限。e2e (モデルの加速) は上流どおり常に min の候補。
 
-  上流 0.11.3 (Autospeed) は e2e を常に候補に入れるので、lead なし加速がモデル任せになる
-  (route 0f6: 36-54km/h で設定速度まで 17km/h あっても aTarget p50 0.09)。⚠ 低速 (<18km/h) は計画が加速を描かない限り
-  e2e を残す (PLN-11b) = 外すと lead なしの赤信号で巡航候補が加速を出す。⚠ モデルを替えたら見直す。
+  12-19 (user「9だけを外すのはあり」): PLN-9 (10-19〜、e2e は減速したいときだけ候補) を外した。op1.0 の Autospeed の形で、
+  市街地で設定速度まで無駄に加速しない側。再生 (Springbock の 1b6〜1b9) で減速・止まれ・前車ありの発進は差 0、
+  前車なしの加速の中央値は 20-40km/h 1.31 -> 1.08 / 40-60km/h 1.21 -> 0.59。⚠ 戻す (門を入れ直す) なら user に確認。
   """
   src = _read(LONG_PLANNER_PY)
   assert _literal(LONG_PLANNER_PY, 'A_CRUISE_MAX_VALS') == [1.6, 1.2, 0.8, 0.6], '巡航候補の上限が旧版テーブルでない'
-  assert _literal(LONG_PLANNER_PY, 'E2E_LOW_V') <= 5.0, '低速で e2e を外すと lead なしの赤信号で加速しうる'
-  assert 'def e2e_wants_decel(' in src, 'e2e を減速時だけ候補にする判定が落ちた = 上流どおり常に e2e が加速を抑える'
-  assert re.search(r'if use_e2e:\s*\n\s*candidates\.append\(\(output_a_target_e2e', src), \
-    'e2e を条件付きで候補に足す形が崩れた'
-  assert 'if e2e_should_stop or e2e_accel < E2E_DECEL_GATE:' in src, 'e2e の止まれ判定で候補に入れる条件が落ちた (停止に必須)'
+  assert 'def e2e_wants_decel(' not in src and 'use_e2e' not in src, 'PLN-9 の門が戻っている (12-19 に外した。戻すなら user に確認)'
+  cands = (r"candidates = \[\(output_a_target_mpc, self\.mpc\.source, output_should_stop_mpc\),\s*\n" +
+           r"\s*\(self\.a_cruise, LongitudinalPlanSource\.cruise, cruise_should_stop\),\s*\n" +
+           r"\s*\(output_a_target_e2e, LongitudinalPlanSource\.e2e, output_should_stop_e2e\)\]")
+  assert re.search(cands, src), 'min の候補が MPC / 巡航 / e2e の 3 つでない (e2e が常に候補でなくなった)'
   assert "sm['controlsState'].curvature" in src, 'カーブ中の総加速度制限 (旧版) が落ちた'
   # 12-04 追従: 上流 #39266 は巡航候補に 1 秒フィルタ (smooth_value) を入れた。GS の巡航候補は旧版テーブル + ジャーク制限のまま
   # にしてある (入れると立ち上がりが遅くなる = user 10-20「発車後アクセルが弱い」の向き)。下限の a_target_prev (#39127) は上流どおり
@@ -797,7 +797,7 @@ def test_pln9_e2e_only_caps_when_decelerating():
     'plannerd が vehicleParameters を購読していない = roll を読めず plannerd が落ちる'
   # 12-04 追従: 上流の加速ブーストは、モデルが止まれ (action.shouldStop) と言っている間は乗せない (旧 sunnypilot ブーストと同じ
   # 条件)。PLN-10 がモデルの止まれを外して出るとき、e2e 候補はこれで PLAN_GO_ACCEL の 0.5 のままになる (乗せると 0.9)。
-  # ⚠ 指令が 0.5 で走り続けるわけではない: 計画が加速を描けば PLN-11b で e2e が候補から外れ、巡航候補に移る。
+  # ⚠ 指令が 0.5 で走り続けるわけではない: PLN-10 は PLAN_GO_MAX_V 未満だけ。その先はモデルの加速 (+ ブースト) が e2e 候補。
   # 非有限は捨てて作り直す: 上流のフィルタは NaN を 1 枚食うと e2e 候補が min から外れたまま、+inf だとブースト最大のまま固着する。
   # +inf は戻り値が有限なので、フィルタの中身も見ること
   boost = (r'if not np\.all\(np\.isfinite\(\[boosted_a_target_e2e, self\.accel_boost\.plan_ahead_filter\.x, ' +
@@ -836,29 +836,17 @@ def test_pln11_launch_and_nolead_decel():
   """PLN-11 (10-20 実走の指摘 3 点、いずれも PLN-9 の副作用)。
 
   a: 巡航候補の止まれは立ち上げ前の目標で判定 (停止中の指令から立ち上げた値で判定すると発進が遅れる)
-  b: 低速でも計画が加速を描いたら e2e を外す (18km/h 未満で常に残すと ~25km/h までモデルの弱い加速になる)。
-     ⚠ 止まれが立っている間は外さない (赤で巡航候補が加速を出さないように)
-  c: lead なしで止まるつもりのない e2e 減速は A_CRUISE_MIN (PLN-12 で -0.3) まで
+  b: (12-19 に PLN-9 ごと外した) 低速でも計画が加速を描いたら e2e を候補から外す
+  c: lead なしで止まるつもりのない e2e 減速は A_CRUISE_MIN (PLN-12 で -0.3) まで (e2e が常に候補になった後も残す)
   """
   src = _read(LONG_PLANNER_PY)
   assert 'cruise_should_stop = should_stop(v_ego, get_cruise_target(' in src, 'PLN-11a: 立ち上げ後の値で止まれを判定している'
   assert 'cruise_should_stop = should_stop(v_ego, self.a_cruise)' not in src
-  wants = src[src.index('def e2e_wants_decel('):src.index('class LongitudinalPlanner(')]
-  assert wants.index('e2e_should_stop') < wants.index('E2E_LOW_V'), 'PLN-11b: 低速の判定より先に止まれを拾わないと赤で外れる'
-  assert 0.0 < _literal(LONG_PLANNER_PY, 'E2E_LOW_GO_MARGIN') <= 0.5
   assert 'output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)' in src, 'PLN-11c: lead なしの e2e 減速が A_CRUISE_MIN で止まらない'
   assert 0.0 < _literal(LONG_PLANNER_PY, 'E2E_STOP_PLAN_V') <= 2.0
-  # c は PLN-10 の後 (発進の下限を上書きしない)、PLN-9 の門の前
+  # c は PLN-10 の後 (発進の下限を上書きしない)、候補を並べる前
   assert src.index('output_a_target_e2e = max(output_a_target_e2e, PLAN_GO_ACCEL)') < \
-         src.index('output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)') < src.index('if e2e_wants_decel(')
-  # 12-09 (user 判断「直して配る」): 門には -0.3 に揃える前の値を渡す。
-  # c を入れたとき (964e44d41c) の床は -0.5 で、門の「-0.3 より深いか」を通っていた。同じ日の PLN-12 (0b98dad560) で床を -0.3 に
-  # 下げて門と同じ値になり、計画速度が 0.85 倍を下回らない軽い減速では e2e が候補に入らなくなっていた
-  # (= -0.3 で減速するつもりが、巡航候補のまま設定速度へ加速する)。⚠ 床か門の値を動かすときは、この 2 つの関係を見直すこと
-  assert src.index('e2e_before_floor = output_a_target_e2e\n') < src.index('output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)'), \
-    '門に渡す値を、-0.3 に揃えた後で取っている'
-  assert 'if e2e_wants_decel(v_ego, e2e_before_floor, output_should_stop_e2e,' in src, \
-    'PLN-9 の門が -0.3 に揃えた後の値を見ている = lead なしの軽い減速で e2e が候補に入らない'
+         src.index('output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)') < src.index('candidates = [')
 
 
 def test_pln14_stop_plans_from_real_speed():
@@ -873,7 +861,7 @@ def test_pln14_stop_plans_from_real_speed():
   assert _literal(LONG_PLANNER_PY, 'V_DESIRED_RC') == 2.0, '加速・高速側は上流の値のまま'
   assert 0.0 < _literal(LONG_PLANNER_PY, 'V_DESIRED_RC_DECEL') <= 0.5, '止まり際の時定数が範囲外 (sim は 0.2。0.5 で効果は約 7 割)'
   assert _literal(LONG_PLANNER_PY, 'V_DESIRED_RC_DECEL_BP') == [5.0, 8.0], '低速だけに限る帯が変わった (sim で評価したのは停止だけ)'
-  fn = src[src.index('def get_v_desired_rc('):src.index('def e2e_wants_decel(')]
+  fn = src[src.index('def get_v_desired_rc('):src.index('class LongitudinalPlanner(')]
   assert 'if a_target_prev >= 0.0:\n    return V_DESIRED_RC\n' in fn, '加速・発進まで実速度寄りになっている (未評価)'
   # 時定数を切り替えてから寄せる。切り替えが落ちると上流の 2.0s に戻る
   assert src.index('self.v_desired_filter.update_alpha(get_v_desired_rc(v_ego, self.output_a_target))') < \
@@ -2216,8 +2204,8 @@ def test_pln17_planner_calls_lead_creep_and_constants_stay_safe():
   call = re.search(pat, src)
   assert call, 'planner から lead_creep の呼び出しが消えた / 形が変わった'
   assert 'self.lead_creep = LeadCreep(dt)' in src and 'self.lead_creep.reset()' in src, '生成か、縦が外れたときの reset が消えた'
-  # 呼ぶ場所: MPC とモデルの止まれが出そろったあと・PLN-9 (e2e を候補に入れるかの判定) より前
-  assert src.index('output_should_stop_mpc = should_stop(') < call.start() < src.index('if e2e_wants_decel('), 'lead_creep を呼ぶ位置がずれた'
+  # 呼ぶ場所: MPC とモデルの止まれが出そろったあと・候補を並べる前
+  assert src.index('output_should_stop_mpc = should_stop(') < call.start() < src.index('candidates = ['), 'lead_creep を呼ぶ位置がずれた'
   assert LEAD_CREEP_PY in GS_TOUCHED_FILES
 
 
@@ -2225,36 +2213,6 @@ def test_pln17_planner_calls_lead_creep_and_constants_stay_safe():
 # 12) 走りを決める純関数を動かして見る (12-09: 文字列の見張りだけだった所に足した)
 #     上流ファイルの中の「呼び出しの形」は上の各テストが見る。ここは値と分岐を実際に計算させる。
 # ===========================================================================
-
-def test_pln9_e2e_candidate_gate_behaves():
-  """PLN-9 / PLN-11b の門 (e2e_wants_decel): e2e を min の候補に入れるのは、モデルが減速・停止したい場面だけ。
-
-  上流 (Autospeed) は常に入れるので、門が落ちると lead なしの加速がモデル任せに戻る (36-54km/h で aTarget p50 0.09)。
-  """
-  want = {'E2E_DECEL_GATE', 'E2E_LOW_V', 'E2E_LOW_GO_MARGIN', 'E2E_SLOWDOWN_N', 'E2E_SLOWDOWN_FRAC', 'PLAN_GO_IDX', 'e2e_wants_decel'}
-  gate = _exec_parts(LONG_PLANNER_PY, want, {'np': _scalar_np()})['e2e_wants_decel']
-
-  def flat(v):
-    return [v] * 33
-
-  # 止まれと、はっきりした減速 (-0.3 より深い) は速度によらず入れる
-  assert gate(20.0, 0.5, True, flat(20.0)), '止まれが立っているのに e2e が候補に入らない (停止に必須)'
-  assert gate(20.0, -0.4, False, flat(20.0)), 'モデルが -0.4 で減速したいのに e2e が候補に入らない'
-  # 床 (A_CRUISE_MIN = -0.3) に揃えた値は「-0.3 より深い」に入らない。planner が門に揃える前の値を渡すのはこのため (12-09)
-  assert not gate(20.0, -0.3, False, flat(20.0)) and gate(20.0, -0.31, False, flat(20.0)), '門の境目が -0.3 でなくなった'
-  # 巡航中: 計画速度が約 4 秒先までに 0.85 倍を下回る = 減速するつもり。変わらなければ入れない (加速は巡航候補で決める)
-  assert not gate(15.0, 0.2, False, flat(15.0)), '減速するつもりのない場面で e2e が候補に入った = lead なしの加速がモデル任せに戻る'
-  assert gate(15.0, 0.2, False, [15.0 - 0.2 * i for i in range(33)]), '計画が 4 秒先で 0.73 倍まで落ちるのに e2e が入らない'
-  assert not gate(15.0, 0.2, False, [15.0 - 0.05 * i for i in range(33)]), '計画が 0.93 倍に落ちるだけで e2e が入った (0.85 倍が境目)'
-  # 低速 (18km/h 未満): 計画が加速を描いていない限り入れる (前車なしの赤信号で巡航候補が加速しないように)
-  assert gate(2.0, 0.0, False, flat(2.0)), '低速で e2e が外れた = 前車なしの赤信号で巡航候補が加速を出す'
-  go = [2.0 + 0.05 * i for i in range(33)]   # 約 2.2 秒先 (PLAN_GO_IDX) で v + 0.75
-  assert not gate(2.0, 0.0, False, go), '低速で計画が加速を描いても e2e が残る = 発進後 25km/h までモデルの弱い加速になる (PLN-11b)'
-  assert gate(2.0, 0.0, True, go), '止まれが立っているのに低速で e2e が外れた = 赤で巡航候補が加速する'
-  assert gate(2.0, 0.0, False, flat(2.0 + 0.3)), '計画が v + 0.3 ちょうどで外れた (超えたときだけ)'
-  # 計画が読めない (短い) ときは上流どおり入れる (安全側)
-  assert gate(15.0, 0.2, False, [15.0] * 5) and gate(2.0, 0.0, False, [])
-
 
 def test_pln1_7_extra_stop_distance_behaves():
   """PLN-1_7 の上乗せ量: 前車が止まっているときだけ全量、動いていれば抜ける。停止から少し進むだけのときは上乗せしない (10-10)。"""
