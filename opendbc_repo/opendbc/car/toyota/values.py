@@ -62,7 +62,9 @@ class CarControllerParams:
       # 開ループの試算 (archive/probes/_delta_up_sim.py、FTMV1.1 の route 198-19d): 20 で揺れの指標 +7% (5-30km/h) / +12% (30-60km/h)、
       # 0->1500 が 0.88s -> 0.75s。17 でも横 active の 13% (一般道 22%) で上限に張り付いていた。
       # ⚠ 低速の左右往復が再発するかは走らないと分からない (車が動けば次の指令も変わる)。出たら 17 に戻す。モデルを替えたら見直す。
-      self.STEER_DELTA_UP = 20
+      # 12-19: 20 -> 22 (user 判断。20 で往復は出ていない = user 体感)。0->1500 が 0.75s -> 0.68s。
+      # 1b5/1b6 (手が入っていない時間) で要求が上限に張り付いたフレームの 6-7 割がまだ立ち上げ中だった。往復が出たら 20 に戻す。
+      self.STEER_DELTA_UP = 22
       # Stage 8: 戻しの上限は delta 値でなく EPS の追従能力。fault は全て |torque|>=741 の高トルク帯で乖離が
       # STEER_ERROR_MAX に達した瞬間、clip の 9 割は |torque|<500 → トルク帯で分け、高側は実証済みの 45。
       self.STEER_DELTA_DOWN = 45
