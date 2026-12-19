@@ -770,7 +770,7 @@ def test_cruise_candidate_gs_table_and_e2e_always_candidate():
   assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset, a_min)' in src, \
     '巡航候補の目標が旧版テーブルを通っていない / カーブ減速 (PLN-16) が目標に渡っていない'
   # 12-04 追従: 上流 #39307 のカーブ減速 (curve_offset) を e2e に足すと GS の門と噛み合わない。新旧の planner を同じ入力で回すと、
-  # lead なしで -0.3 から -2.0 へ 1 フレームで落ち (足した値が E2E_ACCEL_PATH_GATE を割って PLN-11c の床が外れる)、lead ありでは
+  # lead なしで -0.3 から -2.0 へ 1 フレームで落ち (足した値が E2E_ACCEL_PATH_GATE を割って当時の PLN-11c の床が外れる)、lead ありでは
   # 普段候補に無い e2e が min を取って指令が 1.0 前後落ちた。⇒ e2e には足さない
   assert "output_a_target_e2e = sm['modelV2'].action.desiredAcceleration\n" in src, \
     'e2e 候補にモデルの値以外が足されている (上流のカーブ減速は巡航候補に乗せる。e2e に足すと門と噛み合わない)'
@@ -837,16 +837,14 @@ def test_pln11_launch_and_nolead_decel():
 
   a: 巡航候補の止まれは立ち上げ前の目標で判定 (停止中の指令から立ち上げた値で判定すると発進が遅れる)
   b: (12-19 に PLN-9 ごと外した) 低速でも計画が加速を描いたら e2e を候補から外す
-  c: lead なしで止まるつもりのない e2e 減速は A_CRUISE_MIN (PLN-12 で -0.3) まで (e2e が常に候補になった後も残す)
+  c: (12-19 に外した、user「取っ払う」) lead なしで止まるつもりのない e2e 減速を A_CRUISE_MIN (-0.3) で止める床。
+     床が効いた 15 区間は全部に減速の理由があり、運転者がブレーキを踏んだ 2 回は床がモデルの減速を -0.3 に丸めていた
   """
   src = _read(LONG_PLANNER_PY)
   assert 'cruise_should_stop = should_stop(v_ego, get_cruise_target(' in src, 'PLN-11a: 立ち上げ後の値で止まれを判定している'
   assert 'cruise_should_stop = should_stop(v_ego, self.a_cruise)' not in src
-  assert 'output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)' in src, 'PLN-11c: lead なしの e2e 減速が A_CRUISE_MIN で止まらない'
-  assert 0.0 < _literal(LONG_PLANNER_PY, 'E2E_STOP_PLAN_V') <= 2.0
-  # c は PLN-10 の後 (発進の下限を上書きしない)、候補を並べる前
-  assert src.index('output_a_target_e2e = max(output_a_target_e2e, PLAN_GO_ACCEL)') < \
-         src.index('output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)') < src.index('candidates = [')
+  assert 'output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)' not in src and 'E2E_STOP_PLAN_V' not in src, \
+    'PLN-11c の床が戻っている (12-19 に外した。戻すなら user に確認)'
 
 
 def test_pln14_stop_plans_from_real_speed():

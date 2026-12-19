@@ -78,14 +78,6 @@ PLAN_GO_IDX = 15             # ⚠ 1 点は 20Hz で揺れ (route ed は 0.08-0.
 PLAN_GO_MAX_V = 3.0          # [m/s] ~11km/h 未満 (停止・発進直後) だけ
 PLAN_GO_ACCEL = 0.5          # [m/s^2] 発進の加速度の下限 (穏やかに)
 
-# GS450h PLN-11c (10-20): lead なしで e2e が減速を出すときも、止まるつもりでなければ PLN-5 の A_CRUISE_MIN (PLN-12 で -0.3、
-# 制動灯側に入りにくい深さ) で止める。追従前は lead なしの減速が巡航候補だけだったので -0.5 で収まっていたが、PLN-9 で e2e の減速を
-# そのまま候補に入れたため、lead なしの自主減速が強くなった (user 10-20「前はブレーキランプがつかない -0.5 までに制限してた」)。
-# 12-19 に PLN-9 を外した後も e2e は常に候補なので、同じ理由で残す。
-# 例外 = 止まるつもり (action の止まれ / 計画速度が地平線内で E2E_STOP_PLAN_V を下回る = 信号・一時停止・飛び出し) と、
-# 急な減速 (PLN-1_8 の門 E2E_ACCEL_PATH_GATE より深い)。⚠ 遠い赤信号への接近は、計画が止まりを描くまで A_CRUISE_MIN で減速する
-E2E_STOP_PLAN_V = 1.0        # [m/s] modelV2.velocity (~10s 先まで) の最小がこれ未満 = モデルは止まるつもり
-
 # GS450h PLN-14 (11-13, user 判断「実装する」): 停止車間のばらつきを減らす。上流は MPC を「計画上の速度」(v_desired_filter = 実速度へ
 # 2.0s で寄せつつ自分の目標加速度を積分した値) から解く。GS は低速の減速で車の減速が指令より浅く、計画速度が実速度より 0.24 m/s
 # 低いまま止まりに行くので、その停止での車の効き具合と接近速度で止まる位置が動く。減速を計画している間の低速だけ実速度へ速く寄せる。
@@ -233,7 +225,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # GS450h PLN-16 (12-04 user 判断「SCC Vision でなく上流のカーブ減速を使う・深さは今と同じ -0.3」): 上流 #39307 のカーブ減速
     # (6 秒先までに横 2.8 m/s^2 を超える予測で最大 -0.5、0.5 m/s^3 で出入り) は e2e でなく巡航候補の目標に乗せる (get_cruise_target)。
     # ⚠ 上流の式どおり e2e に足さない (新旧の planner を同じ入力で回して確認)。lead なしでは足した値が E2E_ACCEL_PATH_GATE を割って
-    #   PLN-11c の床が外れ (-0.3 から -2.0 へ 1 フレームで落ちる)、lead ありでは e2e が 1.0 前後落ちて min を取る (12-04 当時の確認)。
+    #   当時の PLN-11c の床が外れ (-0.3 から -2.0 へ 1 フレームで落ちた)、lead ありでは e2e が 1.0 前後落ちて min を取る (12-04 当時の確認)。
     # ⚠ SCC Vision が ON の間は LongitudinalPlannerSP._update_curve_speed が NoCurveSpeed に差し替えるので 0 のまま (カーブは SCC Vision
     #   が受け持つ。12-06 から GS 調整なしの上流そのまま。GS 調整が要るなら 6748ed8653 の vision_controller.py から戻す)
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
@@ -272,10 +264,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       output_should_stop_e2e = False
       output_a_target_e2e = max(output_a_target_e2e, output_a_target_mpc)
 
-    # PLN-11c: lead なしで止まるつもりのない e2e 減速は A_CRUISE_MIN (-0.3、制動灯側に入りにくい深さ) まで
-    if (not sm['radarState'].leadOne.present and not output_should_stop_e2e and output_a_target_e2e > E2E_ACCEL_PATH_GATE
-            and len(plan_v) and float(np.min(np.array(plan_v))) > E2E_STOP_PLAN_V):
-      output_a_target_e2e = max(output_a_target_e2e, A_CRUISE_MIN)
+    # ⚠ 12-19: PLN-11c (10-20〜。lead なしで止まるつもりのない e2e 減速を A_CRUISE_MIN = -0.3 で止める床) を外した = モデルの減速は
+    #   上流どおりそのまま (user 12-19「取っ払う」)。1b6〜1b9 で床が効いた 15 区間を画像つきで見ると、全部に減速の理由
+    #   (先の赤・交差点・radar が拾っていない前車) があり、運転者がブレーキを踏んだ 2 回は床がモデルの -1.68 / -0.52 を -0.3 に
+    #   丸めていた。代わりに「緩めかけてやめた」場面で最大 -0.36〜-0.66 の短い減速が増える。戻すならこのコミットを revert。
+    #   車側の床 (carcontroller の GS_SHALLOW_DECEL_FLOOR、補正で浅い要求を深くしない) は別物なので残す。
 
     # 巡航候補は前回 min を取っていなかったなら今の指令から立ち上げる (e2e -> 巡航の切替で指令が跳ねないように)。
     # ⚠ self.mpc.source は上の mpc.update() で上書きされるので、前回の選択は self.last_plan_source で持つ
