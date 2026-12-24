@@ -10,6 +10,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.selfdrive.controls.lib.lane_change_lead import NO_LEADS, passing_slower_lead  # GS450h PLN-18
 from openpilot.selfdrive.controls.lib.lead_creep import LeadCreep  # GS450h PLN-17
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
@@ -190,10 +191,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
+    # PLN-18: 右への車線変更中、元の車線に残る遅い前車は MPC に渡さない (判定・経緯・検証は lane_change_lead.py)
+    # ⚠ 渡したまま結果だけ浅くすると、MPC の a_prev に減速の計画が溜まり、条件が外れた瞬間に前より深く踏む (12-24 の閉ループ再生で -1.96 -> -3.25)
+    passing_lead = passing_slower_lead(sm['modelV2'], sm['radarState'], v_ego)
+
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
+      self.mpc.update(sm['modelV2'], NO_LEADS if passing_lead else sm['radarState'], personality=personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality)
@@ -257,6 +262,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if self.lead_creep.update(sm['radarState'].leadOne, sm['carState'], v_ego, sm['modelV2'].big, output_should_stop_e2e, output_should_stop_mpc):
       output_should_stop_e2e = False
       output_a_target_e2e = max(output_a_target_e2e, output_a_target_mpc)
+
+    # PLN-18: 前車を外して解いた MPC は「前が空いている」加速を返すので、モデルの加速まで (減速をやめるだけで、ブーストで前車へ寄せない)
+    if passing_lead:
+      output_a_target_mpc = min(output_a_target_mpc, output_a_target_e2e)
 
     # ⚠ 12-19: PLN-11c (10-20〜。lead なしで止まるつもりのない e2e 減速を A_CRUISE_MIN = -0.3 で止める床) を外した = モデルの減速は
     #   上流どおりそのまま (user 12-19「取っ払う」)。1b6〜1b9 で床が効いた 15 区間を画像つきで見ると、全部に減速の理由

@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - run: pip install --disable-pip-version-check pytest
+      - run: pip install --disable-pip-version-check pytest numpy
 
       # ⚠ 追従ブランチ名は毎回変わる (gs450h-follow-YYYYMMDD) ので branches は '**'。
       #   テストがまだ載っていない古いブランチに push したときは hashFiles が空 = skipped。
@@ -41,4 +41,5 @@ jobs:
         run: |
           python -m pytest openpilot/sunnypilot/tests/test_gs450h_customizations.py \
             openpilot/sunnypilot/tests/test_gs450h_agps_order.py \
+            openpilot/sunnypilot/tests/test_gs450h_lane_change_lead.py \
             -q --noconftest --no-header
