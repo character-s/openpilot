@@ -45,7 +45,11 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 #   床は「どこまで深くするか」だけで「いつ発火するか」には関与しない。門は min() のほうで、経路が action より浅ければ何も起きない。
 # ⚠ modeld ではなく planner に置く。modeld で潰すと modelV2.action の記録が補正後になり、壁の位置をログから測れなくなる
 #   (計測 = archive/probes/_e2e_accel_ceiling.py)。
-E2E_ACCEL_PATH_GATE = -2.0   # これより深い要求のときだけ経路を見る
+# 12-25 (user 判断で線形に): 旧版は -2.0 を割った瞬間に丸ごと切り替え、段が付いた (12-24 1c1 seg47: モデル -1.79 -> -2.01 で
+#   指令 -1.79 -> -2.71)。BP の間で 0 -> 全量へ混ぜる。Springbock の 9 走行・OP の縦 109 分の再生で、段は最大 0.74 -> 0.34
+#   (0.2 秒あたり)、止まる位置の差は -0.9〜+0.5m。⚠ -2.5 まで広げると段は 0.25 まで減るが、止まる位置が最大 2.2m 延びる。
+#   -1.0 から始めると普段の減速まで深くなる (比べた道具 = openpilot repo archive/probes/_planner_ab_replay.py)。
+E2E_ACCEL_PATH_BP = [-2.25, -1.5]  # [m/s^2] モデルの要求がこの区間で、経路の効きを 全量 -> 0
 E2E_ACCEL_PATH_FLOOR = -3.0  # ここより深くはしない (ACCEL_MIN -3.5 に 0.5 残す)
 E2E_ACCEL_PATH_N = 9         # 経路の先頭 0.6s (ModelConstants.T_IDXS[8] = 0.625)
 E2E_ACCEL_PATH_RC = 0.15     # 経路 min の平滑 (modeld の LONG_SMOOTH_SECONDS と同じ桁)
@@ -229,8 +233,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    # PLN-1_8: action ヘッドの飽和を、同じモデルの経路で補う。⚠ 門が閉じている間もフィルタは
-    # 回す (開いた瞬間に古い値を出さないため)。shouldStop はモデルの判断のまま触らない。
+    # PLN-1_8: action ヘッドの飽和を、同じモデルの経路で補う。⚠ 効いていない間もフィルタは
+    # 回す (効き始めに古い値を出さないため)。shouldStop はモデルの判断のまま触らない。
     # ⚠ capnp のリストは直接スライスしない。この repo の作法は np.array() 経由
     #   (sunnypilot/.../vision_controller.py と同じ)。
     # ⚠ 10-19 追従: accel_boost より前に置く (boost は補正後の e2e 候補に乗る)。
@@ -238,9 +242,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if len(accel_path) >= E2E_ACCEL_PATH_N:
       path_accel = float(np.min(np.array(accel_path)[:E2E_ACCEL_PATH_N]))
       self.e2e_path_accel.update(float(np.clip(path_accel, ACCEL_MIN, ACCEL_MAX)))
-      if output_a_target_e2e < E2E_ACCEL_PATH_GATE:
-        output_a_target_e2e = max(min(output_a_target_e2e, self.e2e_path_accel.x), E2E_ACCEL_PATH_FLOOR)
-    # ⚠ PLN-1_8 の後に足す。前に足すと、カーブの -0.5 だけで E2E_ACCEL_PATH_GATE を割って経路の補いまで発火する
+      deeper = min(output_a_target_e2e, max(self.e2e_path_accel.x, E2E_ACCEL_PATH_FLOOR))  # 要求より浅くはしない
+      output_a_target_e2e += float(np.interp(output_a_target_e2e, E2E_ACCEL_PATH_BP, [1.0, 0.0])) * (deeper - output_a_target_e2e)
+    # ⚠ PLN-1_8 の後に足す。前に足すと、カーブの -0.5 だけで E2E_ACCEL_PATH_BP に入って経路の補いまで発火する
     output_a_target_e2e += curve_offset
 
     # PLN-10: lead なしの停止で、計画は動いたのに action が止まれのまま → e2e の止まれを外して穏やかに出す

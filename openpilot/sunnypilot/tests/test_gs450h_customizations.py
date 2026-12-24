@@ -776,7 +776,7 @@ def test_cruise_candidate_gs_table_and_e2e_always_candidate():
   assert "curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)" in src, \
     '上流のカーブ減速を呼んでいない (SCC Vision を切るとカーブで何も減速しなくなる)'
   # PLN-1_8 (経路の補い) の後・PLN-10 (発進) の前に足す: 前だとカーブの -0.5 だけで経路の補いが発火し、後ろだと発進の下限 0.5 を削る
-  order = [src.index('max(min(output_a_target_e2e, self.e2e_path_accel.x), E2E_ACCEL_PATH_FLOOR)'),
+  order = [src.index('deeper = min(output_a_target_e2e, max(self.e2e_path_accel.x, E2E_ACCEL_PATH_FLOOR))'),
            src.index('output_a_target_e2e += curve_offset\n'), src.index('if (self.plan_go_armed and')]
   assert order == sorted(order) and src.count('+= curve_offset') == 1, 'カーブ減速を e2e に足す場所が変わった (PLN-1_8 の後・PLN-10 の前)'
   assert re.search(r"personality, sm\['controlsState'\]\.curvature, a_cruise_min\)\n", src), \
@@ -1250,14 +1250,36 @@ def test_panda_firmware_carries_the_gs_steer_limits():
 def test_pln1_8_e2e_path_floor_survives():
   """PLN-1_8 (08-29): e2e の action ヘッドが -2.67 で飽和する壁を、同じモデルの経路 min で補う。
 
-  ⚠ 一律オフセット/スケールは却下済み (誤発火し床は門にならない)。門 `action < -2.0` と床 -3.0 の組。
+  ⚠ 一律オフセット/スケールは却下済み (誤発火し床は門にならない)。床 -3.0 と、効き始めの区間の組。
+  12-25: 門 `action < -2.0` の段をやめ、-1.5 から -2.25 で 0 -> 全量に混ぜる (user 判断)。
   """
-  assert _literal(LONG_PLANNER_PY, 'E2E_ACCEL_PATH_GATE') == -2.0
+  import numpy as np
+  from types import SimpleNamespace
+
+  bp = _literal(LONG_PLANNER_PY, 'E2E_ACCEL_PATH_BP')
+  assert bp == [-2.25, -1.5]
   assert _literal(LONG_PLANNER_PY, 'E2E_ACCEL_PATH_FLOOR') == -3.0
   assert _literal(LONG_PLANNER_PY, 'E2E_ACCEL_PATH_N') == 9
   assert _literal(LONG_PLANNER_PY, 'E2E_ACCEL_PATH_RC') == 0.15
-  assert re.search(r'max\s*\(\s*min\s*\(\s*output_a_target_e2e\s*,.*E2E_ACCEL_PATH_FLOOR\s*\)', _read(LONG_PLANNER_PY)), \
-    '経路 min を e2e 目標に当てる行が無い = 定数だけ載って補強が効いていない'
+
+  # planner の 2 行をそのまま取り出して動かす
+  m = re.search(r'\n +(deeper = min\(.*)\n +(output_a_target_e2e \+= .*E2E_ACCEL_PATH_BP.*)\n', _read(LONG_PLANNER_PY))
+  assert m, '経路 min を e2e 目標に当てる行が無い = 定数だけ載って補強が効いていない'
+  code = compile('\n'.join(m.groups()), LONG_PLANNER_PY, 'exec')
+
+  def out(action, path):
+    ns = {'np': np, 'E2E_ACCEL_PATH_BP': bp, 'E2E_ACCEL_PATH_FLOOR': -3.0, 'output_a_target_e2e': action,
+          'self': SimpleNamespace(e2e_path_accel=SimpleNamespace(x=path))}
+    exec(code, ns)
+    return ns['output_a_target_e2e']
+
+  assert out(-1.4, -2.8) == -1.4 and out(0.5, -2.8) == 0.5, '普段の減速・加速に触っている'
+  assert abs(out(-2.3, -2.7) + 2.7) < 1e-9, '強い減速で経路の深さまで行っていない'
+  assert out(-2.3, -3.4) == -3.0, '床 -3.0 で止まっていない'
+  assert out(-2.3, -1.0) == -2.3 and out(-3.2, -3.4) == -3.2, 'モデルの要求より浅くしている'
+  assert out(-2.3, float('nan')) == -2.3, '経路が非有限のときに要求を壊している'
+  ramp = [out(a, -3.0) for a in np.arange(-1.0, -2.6, -0.01)]
+  assert np.max(np.abs(np.diff(ramp))) < 0.05, '要求が 0.01 動いただけで指令が跳ぶ (段が戻った)'
 
 
 def test_pln5_cruise_decel_floor_survives():
