@@ -196,12 +196,11 @@ class NativeProcess(ManagerProcess):
 class PythonProcess(ManagerProcess):
   launcher: Callable[..., None]
 
-  def __init__(self, name, module, should_run, enabled=True, restart_on_crash=False):
+  def __init__(self, name, module, should_run, enabled=True):
     self.name = name
     self.module = module
     self.should_run = should_run
     self.enabled = enabled
-    self.restart_on_crash = restart_on_crash
     self.launcher = launcher
 
   def start(self) -> None:
@@ -209,19 +208,12 @@ class PythonProcess(ManagerProcess):
     if self.shutting_down:
       self.stop()
 
-    # GS450h: NativeProcess と同じくクラッシュ済みの proc を掃除して再起動できるようにする
-    # (upstream は proc が残っている限り下の return で no-op になる)。
-    # ⚠ restart_on_crash=False のプロセスでは reap_if_crashed が即 return するので挙動は変わらない。
-    self.reap_if_crashed()
     if self.proc is not None:
       return
 
     cloudlog.info(f"starting python {self.module}")
     self.proc = Process(name=self.name, target=self.launcher, args=(self.module, self.name))
     self.proc.start()
-    # ⚠ NativeProcess と同じく起動時刻を残す。無いと reap_if_crashed の「CRASH_FORGET 生きられたら忘れる」が
-    #   Python プロセスでは一度も成立せず、crash_count が増える一方で待ちが RESTART_BACKOFF_MAX に張り付く
-    self.last_start_t = time.monotonic()
     self.shutting_down = False
 
 

@@ -1559,9 +1559,10 @@ def test_modeld_restart_on_crash_survives():
   assert re.search(r'RESTART_BACKOFF\s*\*\s*\(\s*2\s*\*\*\s*self\.crash_count\s*\)', src), '倍々 backoff が落ちている'
   assert re.search(r'now - self\.last_start_t > self\.CRASH_FORGET', src), \
     '忘却の基準が「生きられた時間」でなくなっている (最後のクラッシュ基準だと待ちが伸びない)'
-  # 11-21 Fable review: PythonProcess.start() が起動時刻を残さず、Python プロセス (locationd など) では忘却が一度も成立しなかった
-  assert len(re.findall(r'self\.proc\.start\(\)\s*\n(?:\s*#.*\n)*\s*self\.last_start_t = time\.monotonic\(\)', src)) >= 2, \
-    'NativeProcess / PythonProcess のどちらかが start() で last_start_t を更新していない'
+  # 使うのは modeld (NativeProcess) だけ。PythonProcess 側は 12-25 に locationd の見張りと一緒に外し、上流と同一
+  native = src[src.index('class NativeProcess'):src.index('class PythonProcess')]
+  assert re.search(r'self\.proc\.start\(\)\s*\n(?:\s*#.*\n)*\s*self\.last_start_t = time\.monotonic\(\)', native), \
+    'NativeProcess.start() が last_start_t を更新していない = 忘却が一度も成立しない'
 
 
 def test_modeld_nonfinite_output_is_capped():
