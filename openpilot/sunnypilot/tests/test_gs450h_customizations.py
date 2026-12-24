@@ -767,29 +767,25 @@ def test_cruise_candidate_gs_table_and_e2e_always_candidate():
   # 止まれの判定 (PLN-11a) は実速度のまま: 計画速度に替えると停止中の発進の門が動く (再生で確かめていない)
   assert 'cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality,' in src, \
     '巡航候補の止まれの判定が実速度でなくなった'
-  assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset, a_min)' in src, \
-    '巡航候補の目標が旧版テーブルを通っていない / カーブ減速 (PLN-16) が目標に渡っていない'
-  # 12-04 追従: 上流 #39307 のカーブ減速 (curve_offset) を e2e に足すと GS の門と噛み合わない。新旧の planner を同じ入力で回すと、
-  # lead なしで -0.3 から -2.0 へ 1 フレームで落ち (足した値が E2E_ACCEL_PATH_GATE を割って当時の PLN-11c の床が外れる)、lead ありでは
-  # 普段候補に無い e2e が min を取って指令が 1.0 前後落ちた。⇒ e2e には足さない
-  assert "output_a_target_e2e = sm['modelV2'].action.desiredAcceleration\n" in src, \
-    'e2e 候補にモデルの値以外が足されている (上流のカーブ減速は巡航候補に乗せる。e2e に足すと門と噛み合わない)'
-  # PLN-16 (12-04 user 判断「SCC Vision でなく上流のカーブ減速を使う・深さは今と同じ -0.3」): 巡航候補の目標に乗せ、-0.3 で止める。
+  assert 'target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, a_min)' in src, \
+    '巡航候補の目標が旧版テーブルを通っていない'
+  assert "output_a_target_e2e = sm['modelV2'].action.desiredAcceleration\n" in src, 'e2e 候補の元がモデルの値でない'
+  # 12-24 (user「カーブだけ」): PLN-16 (12-04〜。上流のカーブ減速を巡航候補の目標に乗せ -0.3 で止める) を外した = 上流どおり e2e 候補に
+  # 最大 -0.5 を足し、その間はブーストを切る。⚠ 戻すなら user に確認。
   # SCC Vision が ON の間は上流の SP 層が 0 を返す実装に差し替える (= SCC Vision の設定で切り替わる)
   assert "curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)" in src, \
     '上流のカーブ減速を呼んでいない (SCC Vision を切るとカーブで何も減速しなくなる)'
-  assert 'return min(target, max(target + curve_offset, A_CRUISE_MIN))' in src, \
-    'カーブ減速が巡航候補の目標に乗っていない / 深さの床が変わった (-0.3 は user 判断。変えるなら確認)'
-  assert re.search(r"personality, sm\['controlsState'\]\.curvature, curve_offset, a_cruise_min\)\n", src), \
-    '巡航候補の計算にカーブ減速を渡していない / forceDecel のときの下限 (上流 #39574) を渡していない'
-  # ⚠ ジャーク制限の後 (min の候補) で足すと、PLN-9 の立ち上げ直しと噛み合って指令が鋸歯になる (ハーネスで確認: 追従 +0.2 で 0.45 の段差)
-  assert '(self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)' in src, \
-    '巡航候補が self.a_cruise でない (カーブ減速を min の所で足すと指令が鋸歯になる。目標 get_cruise_target に乗せること)'
+  # PLN-1_8 (経路の補い) の後・PLN-10 (発進) の前に足す: 前だとカーブの -0.5 だけで経路の補いが発火し、後ろだと発進の下限 0.5 を削る
+  order = [src.index('max(min(output_a_target_e2e, self.e2e_path_accel.x), E2E_ACCEL_PATH_FLOOR)'),
+           src.index('output_a_target_e2e += curve_offset\n'), src.index('if (self.plan_go_armed and')]
+  assert order == sorted(order) and src.count('+= curve_offset') == 1, 'カーブ減速を e2e に足す場所が変わった (PLN-1_8 の後・PLN-10 の前)'
+  assert re.search(r"personality, sm\['controlsState'\]\.curvature, a_cruise_min\)\n", src), \
+    'forceDecel のときの下限 (上流 #39574) を渡していない / 巡航候補にカーブ減速が戻っている'
+  assert '(self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop)' in src, '巡航候補が self.a_cruise でない'
   # 止まれの判定はカーブ減速を入れない目標で (PLN-11a)
   assert "cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality, sm['controlsState'].curvature))" in src, \
     '止まれの判定にカーブ減速が入った (PLN-11a の判定はカーブ減速なしの目標で)'
-  assert 'self.accel_boost.update(sm, output_a_target_e2e, 0.0)' in src, \
-    'ブーストにカーブ減速を渡している = 発進直後の右左折で e2e 候補のブースト分が 1 フレームで抜ける'
+  assert 'self.accel_boost.update(sm, output_a_target_e2e, curve_offset)' in src, 'カーブ減速の間もブーストが乗る (上流は切る)'
   assert 'self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)' in \
     _read('openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py'), \
     'SCC Vision が ON のとき上流のカーブ減速を止める切り替えが上流の SP 層から消えた = 両方が同時に減速する'
@@ -1152,7 +1148,7 @@ GS_TOUCHED_FILES = [
   LONGCONTROL_PY, DRIVE_HELPERS_PY, LONG_MPC_PY,
   MODELD_PY, NNLC_PY, TORQUE_EXT_BASE_PY,
   # 12-06: SCC Vision / SCC Map (vision_controller.py・map_controller.py) と osm_map_data.py は外した。c4 は 12-04 から両方 OFF で、
-  # カーブは上流のカーブ減速 (PLN-16) が受け持つ。3 つとも上流と同一に戻した (GS の調整 PLN-6 / PLN-1_3 は 6748ed8653 にある)
+  # カーブは上流のカーブ減速が受け持つ。3 つとも上流と同一に戻した (GS の調整 PLN-6 / PLN-1_3 は 6748ed8653 にある)
   MICI_MODELS_PY, MICI_TOGGLES_PY,
   'openpilot/selfdrive/controls/controlsd.py',
   'openpilot/selfdrive/controls/lib/latcontrol_torque.py',
@@ -1277,9 +1273,8 @@ def test_pln5_cruise_decel_floor_survives():
   tgt = ns['get_cruise_target']
   # 設定速度を 10km/h 下げただけ / 0 まで下げた: どちらも -0.3 で止まる (深さは挙動で見る。12-08 までは clip の行の文字列を見ていた)
   assert tgt(20.0 - 2.8, 20.0) == -0.3 and tgt(0.0, 20.0) == -0.3, '巡航の減速要求が A_CRUISE_MIN で止まっていない'
-  # 設定速度まで余裕があれば上限表どおり (72km/h で 0.93)、カーブ減速 (PLN-16) は目標から最大 0.5 引くが -0.3 より下げない
-  assert abs(tgt(30.0, 20.0) - 0.9333) < 1e-3 and abs(tgt(30.0, 20.0, curve_offset=-0.5) - 0.4333) < 1e-3
-  assert tgt(20.1, 20.0, curve_offset=-0.5) == -0.3
+  # 設定速度まで余裕があれば上限表どおり (72km/h で 0.93)
+  assert abs(tgt(30.0, 20.0) - 0.9333) < 1e-3
 
 
 def _load_cruise_law():
@@ -1331,8 +1326,8 @@ def test_force_decel_keeps_shallow_cruise_floor():
   for _ in range(40):
     a = law(0.0, 20.0, a, a, 0.05, a_min=ns['A_FORCE_DECEL_MIN'])
   assert abs(a - -0.3) < 1e-6, f'forceDecel の減速が 2 秒で {a:.2f}'
-  # 下限を渡す仕組みそのものは生きている (上流どおりの値を渡せば深くなり、カーブ減速の床 -0.3 が浅くしない)
-  assert tgt(0.0, 20.0, a_min=-1.2) == -1.2 and tgt(0.0, 20.0, curve_offset=-0.5, a_min=-1.2) == -1.2
+  # 下限を渡す仕組みそのものは生きている (上流どおりの値を渡せば深くなる)
+  assert tgt(0.0, 20.0, a_min=-1.2) == -1.2
   src = _read(LONG_PLANNER_PY)
   assert re.search(r"a_cruise_min = A_CRUISE_MIN\n\s+if sm\['controlsState'\]\.forceDecel:\n\s+v_cruise = 0\.0\n\s+a_cruise_min = A_FORCE_DECEL_MIN\n", src), \
     'forceDecel のときだけ下限を替える上流の形でない (ふだんの巡航に A_FORCE_DECEL_MIN が掛かると、値を替えたとき設定速度を下げただけで深く減速する)'

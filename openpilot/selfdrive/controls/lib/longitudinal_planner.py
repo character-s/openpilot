@@ -98,30 +98,22 @@ def get_max_accel(v_ego, personality=log.LongitudinalPersonality.standard):
   return max_accel
 
 
-def get_cruise_target(v_cruise, v_ego, personality=log.LongitudinalPersonality.standard, curvature=0.0, curve_offset=0.0,
-                      a_min=A_CRUISE_MIN):
+def get_cruise_target(v_cruise, v_ego, personality=log.LongitudinalPersonality.standard, curvature=0.0, a_min=A_CRUISE_MIN):
   """巡航候補の目標 (ジャーク制限の前)。a_min は上流 #39574 の形 (forceDecel のとき A_FORCE_DECEL_MIN。GS では A_CRUISE_MIN と同じ値)"""
   max_accel = get_max_accel(v_ego, personality)
   # カーブ中は総加速度 (前後 + 横) で抑える。横加速度は controlsState.curvature (舵角からオフセット補正済み) から
   a_total_max = np.interp(v_ego, _A_TOTAL_MAX_BP, _A_TOTAL_MAX_V)
   a_y = v_ego ** 2 * abs(curvature)
   max_accel = min(max_accel, float(np.sqrt(max(a_total_max ** 2 - a_y ** 2, 0.))))
-  target = float(np.clip(v_cruise - v_ego, a_min, max_accel))
-  # PLN-16: 上流のカーブ減速 (curve_offset = 0 .. -0.5) は目標に乗せる。カーブ減速で下げるのは A_CRUISE_MIN (-0.3) まで
-  # (user 12-04「今と同じ -0.3」。上流は床なしで -0.5)。加速中なら加速が最大 0.5 弱まり、設定速度付近やカーブ中
-  # (総加速度制限で上限 0) なら -0.3 で止まる。
-  # ⚠ ジャーク制限の後 (min の候補にする所) で足さないこと。GS は lead / e2e が min を取るたびに巡航候補を今の指令から
-  #   立ち上げ直すので、そこへ -0.5 を足すと巡航候補が毎回指令の 0.5 下に現れて min を奪い返す = 指令が鋸歯になる
-  #   (新旧の planner を同じ入力で回して確認: 先行車追従 +0.2 で 1 フレームに 0.45 落ちる繰り返し)。SCC Vision の鋸歯と同じ形
-  return min(target, max(target + curve_offset, A_CRUISE_MIN))
+  return float(np.clip(v_cruise - v_ego, a_min, max_accel))
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, personality=log.LongitudinalPersonality.standard, curvature=0.0,
-                     curve_offset=0.0, a_min=A_CRUISE_MIN):
+                     a_min=A_CRUISE_MIN):
   # GS の巡航候補は旧版テーブル + ジャーク制限。上流 #39266 の 1 秒フィルタ (smooth_value) は GS では入れず、上流も #39589 (12-05) で外した。
   # 下限の a_target_prev (上流 #39127 = 設定速度を下げたときの遅れ取り) は上流どおり。GS は呼び出し側で a_cruise_prev を今の指令に
   # 寄せている (下の「巡航候補は前回 min を取っていなかったなら」) ので、SCC / SLA が指令を書き換えない限り値は今までと変わらない
-  target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, curve_offset, a_min)
+  target_accel = get_cruise_target(v_cruise, v_ego, personality, curvature, a_min)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
@@ -222,10 +214,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
-    # GS450h PLN-16 (12-04 user 判断「SCC Vision でなく上流のカーブ減速を使う・深さは今と同じ -0.3」): 上流 #39307 のカーブ減速
-    # (6 秒先までに横 2.8 m/s^2 を超える予測で最大 -0.5、0.5 m/s^3 で出入り) は e2e でなく巡航候補の目標に乗せる (get_cruise_target)。
-    # ⚠ 上流の式どおり e2e に足さない (新旧の planner を同じ入力で回して確認)。lead なしでは足した値が E2E_ACCEL_PATH_GATE を割って
-    #   当時の PLN-11c の床が外れ (-0.3 から -2.0 へ 1 フレームで落ちた)、lead ありでは e2e が 1.0 前後落ちて min を取る (12-04 当時の確認)。
+    # 上流 #39307 のカーブ減速 (6 秒先までに横 2.8 m/s^2 を超える予測で最大 -0.5、0.5 m/s^3 で出入り)。上流どおり e2e 候補に足す。
+    # ⚠ 12-24: PLN-16 (12-04〜。巡航候補の目標に乗せて -0.3 で止める) を外した (user「カーブだけ」)。当時 e2e に足せなかった理由
+    #   (PLN-9 の門と PLN-11c の床との噛み合わせ) は 12-19 に両方外して無くなった。1ba〜1c2 の再生で差が出たのは本物のカーブ 9 か所
+    #   だけで、うち 6 か所は運転者が手でハンドルを足していた (要る横 G 2.9〜3.5 に GS の上限が届かない) = 速度を落とす側が正しい。
     # ⚠ SCC Vision が ON の間は LongitudinalPlannerSP._update_curve_speed が NoCurveSpeed に差し替えるので 0 のまま (カーブは SCC Vision
     #   が受け持つ。12-06 から GS 調整なしの上流そのまま。GS 調整が要るなら 6748ed8653 の vision_controller.py から戻す)
     curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
@@ -243,6 +235,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.e2e_path_accel.update(float(np.clip(path_accel, ACCEL_MIN, ACCEL_MAX)))
       if output_a_target_e2e < E2E_ACCEL_PATH_GATE:
         output_a_target_e2e = max(min(output_a_target_e2e, self.e2e_path_accel.x), E2E_ACCEL_PATH_FLOOR)
+    # ⚠ PLN-1_8 の後に足す。前に足すと、カーブの -0.5 だけで E2E_ACCEL_PATH_GATE を割って経路の補いまで発火する
+    output_a_target_e2e += curve_offset
 
     # PLN-10: lead なしの停止で、計画は動いたのに action が止まれのまま → e2e の止まれを外して穏やかに出す
     # ⚠ 停止から始まった低速区間だけ (11-21 Fable review)。v < PLAN_GO_MAX_V だけだと、止まりに行く途中 (減速して 11km/h を
@@ -277,11 +271,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # 上流の説明は「設定速度付近の行き過ぎと振動を直す、ハイブリッドのトヨタの回転数は普通のまま」。
     # GS は加速上限のテーブルとカーブの総加速度制限も同じ速度で引く。止まれの判定 (下の PLN-11a) は実速度のまま
     self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, a_cruise_prev, prev_output_a_target, self.dt,
-                                     personality, sm['controlsState'].curvature, curve_offset, a_cruise_min)
+                                     personality, sm['controlsState'].curvature, a_cruise_min)
     # PLN-11a: 止まれは立ち上げ前の目標で判定する。停止中は指令 (e2e の止まれ) から立ち上げるので self.a_cruise も
     # 0.1 未満にいて、PLN-10 が止まれを外しても巡航候補が止まれを出し続け、PLN-3 の窓 (当時 1.5s) の始まりが遅れていた
     # (user 10-20「lead なし発車の反応が前より遅い」)。上流の巡航候補は停止中も上限にいるので止まれを出さない。
-    # forceDecel (v_cruise = 0) では目標が ~0 になり、今までどおり止まれを出す。PLN-16 のカーブ減速はここには入れない
+    # forceDecel (v_cruise = 0) では目標が ~0 になり、今までどおり止まれを出す
     cruise_should_stop = should_stop(v_ego, get_cruise_target(v_cruise, v_ego, personality, sm['controlsState'].curvature))
 
     # 上流の加速ブースト (personality 別。計画が今の速度より先へ行くほど最大 +0.3 と加速の 2 割増し) は e2e 候補に乗る。
@@ -292,9 +286,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     #   止まれが下りている発進は止まっていても乗るので最大 0.9 で出る。モデルが止まれに転じると 1 フレームでブースト分 (最大 0.4) が抜ける
     # ⚠ 非有限は捨てて作り直す。modelV2.position が NaN / inf のフレームを 1 枚食うと上流のフィルタは固着する (NaN なら以後 e2e 候補が
     #   min から黙って外れ、+inf なら戻り値は有限のままブースト最大が乗り続ける) ⇒ 戻り値だけでなくフィルタの中身も見る
-    # ⚠ PLN-16: ブーストにはカーブ減速を渡さない (0.0)。渡すと発進直後の右左折 (予測横 2.8 超えは 20km/h 未満でも立つ) で
-    #   ブースト分が 1 フレームで抜ける
-    boosted_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, 0.0)
+    # カーブ減速の間は上流どおりブーストを切る (curve_offset を渡す)
+    boosted_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
     if not np.all(np.isfinite([boosted_a_target_e2e, self.accel_boost.plan_ahead_filter.x, self.accel_boost.bias_filter.x])):
       self.accel_boost.reset()
     elif not sm['modelV2'].action.shouldStop:
