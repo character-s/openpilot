@@ -40,4 +40,5 @@ jobs:
         if: hashFiles('openpilot/sunnypilot/tests/test_gs450h_customizations.py') != ''
         run: |
           python -m pytest openpilot/sunnypilot/tests/test_gs450h_customizations.py \
+            openpilot/sunnypilot/tests/test_gs450h_agps_order.py \
             -q --noconftest --no-header

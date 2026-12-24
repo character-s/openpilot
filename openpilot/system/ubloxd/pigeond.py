@@ -308,9 +308,12 @@ def run_receiving(duration: int = 0):
     if assist_messages is not None and not assist_attempted:
       assist_attempted = True
       try:
-        for msg in assist_messages:
-          pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
+        # the receiver rejects ephemerides (MGA-ACK infoCode 1) until it knows the time, and the
+        # system time is often not valid yet in init(). So time and position have to go first
         send_time(pigeon)
+        send_position(pigeon)
+        for msg in assist_messages:
+          pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK + b"\x01", nack=UBLOX_ASSIST_ACK + b"\x00")
         cloudlog.warning("AssistNow messages sent")
       except Exception:
         cloudlog.warning("failed to send AssistNow messages")
