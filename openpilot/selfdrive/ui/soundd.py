@@ -14,6 +14,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
+from openpilot.sunnypilot.selfdrive.ui.escalation_volume import ramp_ceiling  # GS450h
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
 
 SAMPLE_RATE = 48000
@@ -87,6 +88,7 @@ class Soundd(QuietMode):
 
     self.ramp_start_volume = MIN_VOLUME
     self.ramp_start_time = 0.
+    self.ramp_max_volume = MAX_VOLUME  # GS450h
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
@@ -155,6 +157,9 @@ class Soundd(QuietMode):
       if new_alert in RAMP_ALERTS:
         self.ramp_start_volume = self.current_volume
         self.ramp_start_time = time.monotonic()
+        # GS450h: a soft warning that escalates stays close to the volume it already had
+        escalated = self.current_alert == AudibleAlert.warningSoft and new_alert == AudibleAlert.warningImmediateSystem
+        self.ramp_max_volume = ramp_ceiling(escalated, self.current_volume, MAX_VOLUME)
       self.current_alert = new_alert
       self.current_sound_frame = 0
 
@@ -164,6 +169,7 @@ class Soundd(QuietMode):
       self.update_alert(new_alert)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem)
+      self.ramp_max_volume = MAX_VOLUME  # GS450h: selfdrived is gone, always go to max
       self.selfdrive_timeout_alert = True
     elif self.selfdrive_timeout_alert:
       self.update_alert(AudibleAlert.none)
@@ -207,7 +213,7 @@ class Soundd(QuietMode):
         # Ramp up immediate warning sounds over 4s
         if self.current_alert in RAMP_ALERTS:
           elapsed = time.monotonic() - self.ramp_start_time
-          ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
+          ramp_vol = min(self.ramp_max_volume, float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME])))
           self.current_volume = max(self.current_volume, ramp_vol)
 
         rk.keep_time()
