@@ -41,5 +41,6 @@ jobs:
         run: |
           python -m pytest openpilot/sunnypilot/tests/test_gs450h_customizations.py \
             openpilot/sunnypilot/tests/test_gs450h_agps_order.py \
+            openpilot/sunnypilot/tests/test_gs450h_downhill_brake.py \
             openpilot/sunnypilot/tests/test_gs450h_lane_change_lead.py \
             -q --noconftest --no-header

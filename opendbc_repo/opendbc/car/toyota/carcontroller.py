@@ -12,6 +12,7 @@ from opendbc.car.toyota.values import CAR, NO_STOP_TIMER_CAR, TSS2_CAR, \
                                         CarControllerParams, ToyotaFlags
 from opendbc.can import CANPacker
 
+from opendbc.sunnypilot.car.toyota.downhill_brake import DownhillBrake
 from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, TSS2_SMOOTH_KI
@@ -96,6 +97,7 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.aego = FirstOrderFilter(0.0, 0.25, DT_CTRL * 3)
     self.pitch = FirstOrderFilter(0, 0.5, DT_CTRL)
     self.pitch_hp = HighPassFilter(0.0, 0.25, 1.5, DT_CTRL)
+    self.downhill_brake = DownhillBrake(DT_CTRL * 3)  # GS450h PLN-19
 
     self.accel = 0
     self.prev_accel = 0
@@ -287,6 +289,12 @@ class CarController(CarControllerBase, GasInterceptorCarController):
           # constantly slowly unwind integral to recover from large temporary errors
           self.long_pid.i -= ACCEL_PID_UNWIND * float(np.sign(self.long_pid.i))
 
+          # GS450h PLN-19: 下り坂の強めの減速は平地より少し深く (余裕の決め方と検証は downhill_brake.py)
+          gs_downhill = self.CP.carFingerprint == CAR.LEXUS_GS_F and not stopping
+          if gs_downhill:
+            pcm_accel_cmd = self.downhill_brake.target(pcm_accel_cmd, self.pitch.x, CS.out.vEgo)
+          downhill_target = pcm_accel_cmd
+
           error_future = pcm_accel_cmd - a_ego_future
 
           if not stopping:
@@ -300,6 +308,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
                                                speed=CS.out.vEgo,
                                                feedforward=pcm_accel_cmd,
                                                freeze_integrator=actuators.longControlState != LongCtrlState.pid)
+
+          # GS450h PLN-19: それでも足りない分を早く足す
+          pcm_accel_cmd += self.downhill_brake.update(downhill_target, a_ego_blended, gs_downhill)
 
           # GS450h PLN-12: 浅い減速要求 (>= GS_SHALLOW_DECEL_FLOOR) を、目標と実測の差を埋める補正でそれより深くしない
           # (下り坂で目標 -0.18 が指令 -0.45 まで深まり、ACC_BRAKING (制動灯側) が 5.5s 立ちっぱなしになった)。
@@ -315,6 +326,7 @@ class CarController(CarControllerBase, GasInterceptorCarController):
             pcm_accel_cmd = GS_SHALLOW_DECEL_FLOOR
         else:
           self.long_pid.reset()
+          self.downhill_brake.reset()
 
         # Along with rate limiting positive jerk above, this greatly improves gas response time
         # Consider the net acceleration request that the PCM should be applying (pitch included)
