@@ -34,6 +34,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import Butto
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.selfdrive.selfdrived.alert_debounce import BIG_MODEL_WARMUP, LocalizationDebounce, comm_issue_event  # GS450h
 from openpilot.common import gs_readout_mode  # GS450h: 車間ボタンで走行画面の表示を切り替える
+from openpilot.sunnypilot.selfdrive.controls.lib.bsm_wall_filter import BsmWallFilter  # GS450h
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -88,6 +89,7 @@ class SelfdriveD:
     self.big_model_failed = False
     self.big_model_ready_t = 0.
     self.big_model_announced = False
+    self.bsm_wall_filter = BsmWallFilter()  # GS450h
 
     # Setup sockets
     self.pm = messaging.PubMaster(['selfdriveState', 'onroadEvents'] + ['selfdriveStateSP', 'onroadEventsSP'])
@@ -383,12 +385,16 @@ class SelfdriveD:
     # ******************************************************************************************
 
     # Handle lane change
+    left_blindspot, right_blindspot = self.bsm_wall_filter.update(self.sm, CS)  # GS450h: 塀への反応を除く
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection
       mdv2sp = self.sm['modelDataV2SP']
+      # GS450h: 道路の端で車線変更が止まっている時だけ「死角に車」を消す (modeld は生の検知でも止めるので、表示だけ先に許可を出さない)
+      left_blindspot |= CS.leftBlindspot and not mdv2sp.leftLaneChangeEdgeBlock
+      right_blindspot |= CS.rightBlindspot and not mdv2sp.rightLaneChangeEdgeBlock
 
-      if (CS.leftBlindspot and direction == LaneChangeDirection.left) or \
-         (CS.rightBlindspot and direction == LaneChangeDirection.right):
+      if (left_blindspot and direction == LaneChangeDirection.left) or \
+         (right_blindspot and direction == LaneChangeDirection.right):
         self.events.add(EventName.laneChangeBlocked)
 
       elif (mdv2sp.leftLaneChangeEdgeBlock and direction == LaneChangeDirection.left) or \

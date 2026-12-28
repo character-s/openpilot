@@ -9,6 +9,7 @@ import raylib_nb as rl
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.sunnypilot.selfdrive.controls.lib.bsm_wall_filter import BsmWallFilter  # GS450h
 
 
 class BlindSpotIndicators:
@@ -18,13 +19,15 @@ class BlindSpotIndicators:
 
     self._blind_spot_left_alpha_filter = FirstOrderFilter(0, 0.15, 1 / gui_app.target_fps)
     self._blind_spot_right_alpha_filter = FirstOrderFilter(0, 0.15, 1 / gui_app.target_fps)
+    self._bsm_wall_filter = BsmWallFilter()  # GS450h: 塀への反応を表示から除く
 
   def update(self) -> None:
     sm = ui_state.sm
     CS = sm['carState']
 
-    self._blind_spot_left_alpha_filter.update(1.0 if CS.leftBlindspot else 0.0)
-    self._blind_spot_right_alpha_filter.update(1.0 if CS.rightBlindspot else 0.0)
+    left_blindspot, right_blindspot = self._bsm_wall_filter.update(sm, CS)
+    self._blind_spot_left_alpha_filter.update(1.0 if left_blindspot else 0.0)
+    self._blind_spot_right_alpha_filter.update(1.0 if right_blindspot else 0.0)
 
   def render(self, rect: rl.Rectangle) -> None:
     if not ui_state.blindspot:
