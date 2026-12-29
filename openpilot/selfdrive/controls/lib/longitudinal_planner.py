@@ -10,6 +10,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.selfdrive.controls.lib.highway_accel import HighwayAccel  # GS450h PLN-20
 from openpilot.selfdrive.controls.lib.lane_change_lead import NO_LEADS, passing_slower_lead  # GS450h PLN-18
 from openpilot.selfdrive.controls.lib.lead_creep import LeadCreep  # GS450h PLN-17
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
@@ -142,6 +143,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
     self.lead_creep = LeadCreep(dt)  # GS450h PLN-17
+    self.highway_accel = HighwayAccel(dt)  # GS450h PLN-20
 
     self.v_desired_filter = FirstOrderFilter(init_v, V_DESIRED_RC, self.dt)
     self.e2e_path_accel = FirstOrderFilter(0.0, E2E_ACCEL_PATH_RC, self.dt)  # PLN-1_8
@@ -182,6 +184,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.accel_boost.reset()
       self.curve_speed.reset()
       self.lead_creep.reset()
+      self.highway_accel.reset()
 
     # Prevent divergence, smooth in current v_ego
     # PLN-14: 減速を計画している間の低速は実速度へ速く寄せる (self.output_a_target はここでは前回の目標)
@@ -305,6 +308,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.accel_boost.reset()
     elif not sm['modelV2'].action.shouldStop:
       output_a_target_e2e = boosted_a_target_e2e
+
+    # PLN-20: 高速道路では、モデルが減速したがっていない限り e2e 候補を巡航の目標まで持ち上げる (判定・経緯・検証は highway_accel.py)
+    # ⚠ 渡すのはジャーク制限の前の目標。self.a_cruise は e2e が min を取るたびに今の指令から立ち上げ直すので、重みが途中のとき進まなくなる
+    highway_target = get_cruise_target(v_cruise, self.v_desired_filter.x, personality, sm['controlsState'].curvature, a_cruise_min)
+    output_a_target_e2e = self.highway_accel.update(v_ego, sm['modelV2'], output_a_target_e2e, output_should_stop_e2e, curve_offset, highway_target)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),

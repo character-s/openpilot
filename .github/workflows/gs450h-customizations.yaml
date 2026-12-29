@@ -44,5 +44,6 @@ jobs:
             openpilot/sunnypilot/tests/test_gs450h_bsm_wall_filter.py \
             openpilot/sunnypilot/tests/test_gs450h_downhill_brake.py \
             openpilot/sunnypilot/tests/test_gs450h_escalation_volume.py \
+            openpilot/sunnypilot/tests/test_gs450h_highway_accel.py \
             openpilot/sunnypilot/tests/test_gs450h_lane_change_lead.py \
             -q --noconftest --no-header
